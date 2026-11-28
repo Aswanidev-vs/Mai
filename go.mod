@@ -9,8 +9,8 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	github.com/k2-fsa/sherpa-onnx-go v1.13.5
-	github.com/mattn/go-sqlite3 v1.14.44
-	github.com/stretchr/testify v1.12.1
+	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/stretchr/testify v1.11.1
 	github.com/tailscale/win v0.0.0-20250627215312-f4da2b8ee071
 	github.com/tggo/goSentencePiece v1.1.0
 	github.com/yalue/onnxruntime_go v1.27.0
