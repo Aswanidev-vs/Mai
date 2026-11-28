@@ -4,9 +4,9 @@
     "test": "node --test internal/server/static/js/*.test.js transparent/web/js/*.test.js"
   },
   "dependencies": {
-    "@pixiv/three-vrm": "^3.5.5",
+    "@pixiv/three-vrm": "^3.6.0",
     "@pixiv/three-vrm-animation": "^3.3.3",
-    "playwright": "^1.61.1",
+    "playwright": "^1.65.1",
     "three": "^0.185.1"
   }
 }
