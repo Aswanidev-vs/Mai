@@ -6,7 +6,7 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('./audio.js', import.meta.url), 'utf8');
 
-function loadAudioPlayer() {
+function loadAudioPlayer({ autoEnd = true } = {}) {
     class FakeParam {
         constructor() { this.value = 0; this.events = []; }
         setValueAtTime(value, time) { this.value = value; this.events.push(['set', value, time]); }
@@ -22,7 +22,7 @@ function loadAudioPlayer() {
         start(time = 0) {
             this.startTime = time;
             this.context.currentTime = time;
-            queueMicrotask(() => this.onended?.());
+            if (this.context.autoEnd) queueMicrotask(() => this.onended?.());
         }
         stop() {}
     }
@@ -30,6 +30,7 @@ function loadAudioPlayer() {
         constructor() {
             this.currentTime = 0;
             this.state = 'running';
+            this.autoEnd = autoEnd;
             this.destination = new FakeNode();
             this.sources = [];
         }
@@ -48,7 +49,7 @@ function loadAudioPlayer() {
     const player = new context.AudioPlayer();
     player.audioContext = new FakeContext();
     player.analyser = player.audioContext.createAnalyser();
-    return { player, FakeContext };
+    return { player, FakeContext, AudioPlayer: context.AudioPlayer };
 }
 
 function pcmBase64(sampleCount) {
@@ -125,4 +126,29 @@ test('done marker ends speaking and does not require audio', async () => {
     assert.equal(started, 1);
     assert.equal(ended, 1);
     assert.equal(player.playing, false);
+});
+
+test('getLevel is 0 without a context and RMS of the active decoded chunk', async () => {
+    const { AudioPlayer } = loadAudioPlayer();
+    assert.equal(new AudioPlayer().getLevel(), 0);
+
+    // The source does not end on its own, so the PCM window stays active.
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const samples = new Int16Array(160).fill(16384); // constant 0.5 amplitude
+    await player._playSmooth(samples, 16000, false, true, 0.01);
+    const level = player.getLevel();
+    assert.ok(level > 0.45 && level < 0.55, `expected ~0.5, got ${level}`);
+});
+
+test('done waits for the last scheduled source to end', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    let ended = 0;
+    player.onSpeakingEnd = () => ended++;
+    player.queueChunk(new Int16Array([0, 16000, -16000]), 16000, true, false, 0.01);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    // The done marker must not cut the tail off before the source ends.
+    assert.equal(ended, 0);
+    player.audioContext.sources[0].onended();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(ended, 1);
 });

@@ -1376,8 +1376,14 @@ class CharacterRenderer {
         this.lipSyncRelease.lastForcedValue = maxWeight;
     }
 
-    // True 0..1 amplitude from the live audio waveform (time domain).
+    // True 0..1 amplitude from the live audio waveform (time domain). Prefer
+    // the decoded PCM window: it is sample-accurate and also works for muted
+    // (local-speaker) mirrors whose analyser tap is silent.
     _computeRMS() {
+        if (this.audioPlayer && typeof this.audioPlayer.getLevel === 'function') {
+            const level = this.audioPlayer.getLevel();
+            if (level > 0) return level;
+        }
         if (!this.analyser) return 0;
         if (!this.timeData || this.timeData.length !== this.analyser.fftSize) {
             this.timeData = new Uint8Array(this.analyser.fftSize);
@@ -1905,9 +1911,16 @@ class CharacterRenderer {
     }
 
     // Measured from the rendered sentence, not guessed from punctuation.
+    // Prosody for the next sentence usually arrives while the previous one is
+    // still speaking, so this only stores it; prepareVisemes applies it to the
+    // sentence it is actually given instead of re-timing the one already
+    // scheduled. A sentence that was prepared but has not started speaking is
+    // the only one safe to refresh in place.
     setProsody(p) {
         this.prosody = p || null;
-        if (this._lastUtteranceText) this.prepareVisemes(this._lastUtteranceText);
+        if (!this.speaking && this.visemeSchedule && this._lastUtteranceText) {
+            this.prepareVisemes(this._lastUtteranceText);
+        }
     }
 
     setSpeaking(s) {

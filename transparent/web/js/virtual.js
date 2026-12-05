@@ -1226,6 +1226,12 @@ class VirtualOverlay {
     }
 
     _computeRMS() {
+        // Decoded PCM is sample-accurate and works for the muted mirror; only
+        // fall back to the analyser when no chunk is under the playhead.
+        if (this.audio && typeof this.audio.getLevel === 'function') {
+            const level = this.audio.getLevel();
+            if (level > 0) return level;
+        }
         if (!this.analyser) return 0;
         if (!this.timeData || this.timeData.length !== this.analyser.fftSize) {
             this.timeData = new Uint8Array(this.analyser.fftSize);
@@ -1276,9 +1282,10 @@ class VirtualOverlay {
         this.lipEnv += (amp - this.lipEnv) * (1 - Math.exp(-envRate * delta));
 
         const playhead = this._playhead();
-        // The phase wraps: when the audio outlasts the reported duration the
-        // mouth must keep moving instead of freezing on the last viseme.
-        const phase = this.visemeDuration > 0 ? (playhead / this.visemeDuration) % 1 : 0;
+        // Clamp instead of wrapping: if the audio outlasts the reported
+        // duration the mouth holds the final viseme rather than restarting the
+        // sentence from the top.
+        const phase = this.visemeDuration > 0 ? clamp(playhead / this.visemeDuration, 0, 1) : 0;
         const seg = (typeof visemeSegmentAt === 'function' && this.visemeSchedule)
             ? visemeSegmentAt(this.visemeSchedule, phase)
             : null;
@@ -1381,7 +1388,10 @@ class VirtualOverlay {
         });
 
         this.ws.on('tts.chunk', (params) => {
-            if (!params?.audio && !params?.done) return;
+            // Binary frames carry `pcm` (Int16Array); only touch the lazy
+            // base64 `audio` getter when there is no PCM.
+            const hasPCM = params?.pcm && params.pcm.length > 0;
+            if (!hasPCM && !params?.audio && !params?.done) return;
             this.setVisemeDuration(Number(params?.duration_seconds) || 0);
             this._queueAudio(params);
         });
@@ -1396,8 +1406,11 @@ class VirtualOverlay {
     }
 
     _queueAudio(params) {
+        // Prefer the binary Int16Array view: reading params.audio would run the
+        // lazy base64 encoder for every chunk.
+        const pcm = params.pcm && params.pcm.length ? params.pcm : null;
         const chunk = {
-            audio: params.audio || '',
+            audio: pcm || params.audio || '',
             sample_rate: params.sample_rate,
             done: !!params.done,
             duration: Number(params.duration_seconds) || 0,

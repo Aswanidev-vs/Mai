@@ -17,10 +17,11 @@ class AudioPlayer {
         this._utteranceStartCtx = null;
         this._knownDuration = 0;
 
-        // Overlap-add scheduling
+        // Back-to-back scheduling
         this._nextStartTime = 0;       // AudioContext time when next chunk should start
-        this._crossfadeMs = 40;        // 40ms crossfade between chunks
         this._activeSources = [];      // Track active sources for cleanup
+        this._pcmWindows = [];         // Decoded PCM scheduled on the timeline (for getLevel)
+        this._lastSourceEnd = null;    // Resolves when the last scheduled source ends
     }
 
     init() {
@@ -121,8 +122,9 @@ class AudioPlayer {
             }
             const chunk = this.queue.shift();
             try {
-                // Sources are played sequentially, so the next chunk starts
-                // after this one ends. Gain automation still protects boundaries.
+                // The drain loop no longer waits for playback: each chunk is
+                // placed on the AudioContext timeline at the previous chunk's
+                // end, so a burst of WebSocket chunks schedules gap-free.
                 await this._playSmooth(chunk.pcmSource, chunk.sampleRate, chunkIndex > 0, chunk.muted, chunk.durationSeconds);
             } catch (e) {
                 console.error('[Audio] Chunk play error:', e);
@@ -132,20 +134,34 @@ class AudioPlayer {
             if (chunk.done) break;
         }
 
+        // `done` must not cut the tail off: the last scheduled source may
+        // still be playing. Only close the turn once it has actually ended.
+        const lastEnd = this._lastSourceEnd;
+        if (lastEnd) {
+            try { await lastEnd; } catch (e) { /* source already cleaned up */ }
+        }
+
         if (generation === this._generation) {
             this.playing = false;
             this._draining = false;
             this._utteranceStartCtx = null;
             this._nextStartTime = 0;
+            this._lastSourceEnd = null;
             if (this.onSpeakingEnd) this.onSpeakingEnd();
+            // A chunk queued while we waited for the tail belongs to the next
+            // utterance; nothing else will start a drain for it.
+            if (this.queue.length > 0) this._drainQueue();
         }
     }
 
-    // Smooth overlap-add playback — schedules chunk on AudioContext timeline
-    // with crossfade gain to eliminate gaps between chunks. With `muted`, the
-    // chunk is analysed but silent: local speakers own the sound, the tab only
-    // mirrors the timeline for lip sync.
-    _playSmooth(pcmSource, sampleRate, applyCrossfade, muted, durationSeconds = 0) {
+    // Schedule one chunk on the AudioContext timeline. Resolves as soon as the
+    // source starts (not when it ends) so _drainQueue can line up the following
+    // chunks back-to-back; cleanup still happens in onended. `declick` only
+    // adds a few-millisecond ramp between chunks — it never shortens the
+    // spacing, so the realized timeline matches duration_seconds.
+    // With `muted`, the chunk is analysed but silent: local speakers own the
+    // sound, the tab only mirrors the timeline for lip sync.
+    _playSmooth(pcmSource, sampleRate, declick, muted, durationSeconds = 0) {
         return new Promise((resolve, reject) => {
             try {
                 const int16Array = this._decodePCM(pcmSource);
@@ -165,7 +181,7 @@ class AudioPlayer {
                 const source = this.audioContext.createBufferSource();
                 source.buffer = audioBuffer;
 
-                // Gain node for crossfade (and the mute switch)
+                // Gain node for the mute switch (and the de-click ramp)
                 const gainNode = this.audioContext.createGain();
                 source.connect(gainNode);
 
@@ -179,7 +195,11 @@ class AudioPlayer {
                 const now = this.audioContext.currentTime;
                 const startTime = Math.max(this._nextStartTime, now);
                 const chunkDuration = float32Array.length / sr;
-                const crossfade = this._crossfadeMs / 1000;
+
+                // The next chunk starts exactly where this one ends. The old
+                // 40ms early start made the realized audio shorter than the
+                // reported duration, so the playhead drifted ahead of the sound.
+                this._nextStartTime = startTime + chunkDuration;
 
                 // A transcript sentence boundary resets the viseme phase, but its
                 // clock can start only when that sentence's first PCM is scheduled.
@@ -197,30 +217,31 @@ class AudioPlayer {
 
                 if (muted) {
                     // Silent mirror: keep the exact chunk timing (viseme
-                    // positions depend on it) but skip the gain automation.
+                    // positions depend on it) but skip the gain ramp.
                     gainNode.gain.setValueAtTime(0, startTime);
-                    this._nextStartTime = startTime + chunkDuration - (applyCrossfade ? crossfade : 0);
-                } else if (applyCrossfade) {
-                    // Crossfade in (first 40ms of this chunk)
+                } else if (declick) {
+                    // Soften the joint between chunks without moving samples.
+                    const ramp = Math.min(0.004, chunkDuration * 0.25);
                     gainNode.gain.setValueAtTime(0, startTime);
-                    gainNode.gain.linearRampToValueAtTime(1, startTime + crossfade);
-
-                    // Crossfade out (last 40ms of this chunk) — only if more chunks coming
-                    if (this.queue.length > 0) {
-                        const fadeOutStart = startTime + chunkDuration - crossfade;
-                        gainNode.gain.setValueAtTime(1, fadeOutStart);
-                        gainNode.gain.linearRampToValueAtTime(0, startTime + chunkDuration);
-                    }
-
-                    // Schedule the next chunk to start slightly before this one ends
-                    this._nextStartTime = startTime + chunkDuration - crossfade;
+                    gainNode.gain.linearRampToValueAtTime(1, startTime + ramp);
                 } else {
-                    // First chunk of utterance: play at full volume, no fade-in
+                    // First chunk of the utterance: play at full volume.
                     gainNode.gain.setValueAtTime(1, startTime);
-                    this._nextStartTime = startTime + chunkDuration;
                 }
 
-                source.start(startTime);
+                // Keep the decoded samples around so getLevel() can read the
+                // chunk actually under the playhead even when scheduled ahead.
+                const pcmWindow = {
+                    pcm: float32Array,
+                    startTime,
+                    sampleRate: sr,
+                    endTime: startTime + chunkDuration,
+                };
+                this._pcmWindows.push(pcmWindow);
+
+                let resolveEnded;
+                const ended = new Promise((r) => { resolveEnded = r; });
+                this._lastSourceEnd = ended;
 
                 // Track for cleanup
                 const srcInfo = { source, gainNode };
@@ -230,9 +251,14 @@ class AudioPlayer {
                     // Clean up
                     const idx = this._activeSources.indexOf(srcInfo);
                     if (idx >= 0) this._activeSources.splice(idx, 1);
+                    const w = this._pcmWindows.indexOf(pcmWindow);
+                    if (w >= 0) this._pcmWindows.splice(w, 1);
                     try { gainNode.disconnect(); } catch (e) { /* already disconnected */ }
-                    resolve();
+                    resolveEnded();
                 };
+
+                source.start(startTime);
+                resolve();
             } catch (e) {
                 reject(e);
             }
@@ -295,6 +321,8 @@ class AudioPlayer {
             try { src.gainNode.disconnect(); } catch (e) { /* already disconnected */ }
         }
         this._activeSources = [];
+        this._pcmWindows = [];
+        this._lastSourceEnd = null;
         this.playing = false;
         this._draining = false;
         this._utteranceStartCtx = null;
@@ -315,6 +343,37 @@ class AudioPlayer {
     getPlayhead() {
         if (this._utteranceStartCtx === null || !this.audioContext) return 0;
         return Math.max(0, this.audioContext.currentTime - this._utteranceStartCtx);
+    }
+
+    // 0..1 RMS of the decoded PCM actually under the playhead. The analyser
+    // mirrors audible output only; this reads the scheduled window directly, so
+    // it stays sample-accurate for muted (local-speaker) mirrors too. Returns 0
+    // when no chunk is playing so callers can fall back to the analyser.
+    getLevel() {
+        // A suspended context is not advancing the playhead, so nothing is
+        // actually playing: let the caller fall back to the analyser.
+        if (!this.audioContext || this.audioContext.state !== 'running' || this._pcmWindows.length === 0) return 0;
+        const now = this.audioContext.currentTime;
+        let win = null;
+        for (const w of this._pcmWindows) {
+            if (now >= w.startTime && now < w.endTime) { win = w; break; }
+        }
+        if (!win) return 0;
+
+        const sr = win.sampleRate || 24000;
+        const pos = Math.floor((now - win.startTime) * sr);
+        // ~20ms window around the playhead; small and allocation-free.
+        const half = Math.max(1, Math.floor(sr * 0.01));
+        const from = Math.max(0, pos - half);
+        const to = Math.min(win.pcm.length, pos + half);
+        if (to <= from) return 0;
+
+        let sum = 0;
+        for (let i = from; i < to; i++) {
+            const v = win.pcm[i];
+            sum += v * v;
+        }
+        return Math.min(1, Math.sqrt(sum / (to - from)));
     }
 
     getKnownDuration() {
