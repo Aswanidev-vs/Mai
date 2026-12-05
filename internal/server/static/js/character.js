@@ -2517,8 +2517,13 @@ class CharacterRenderer {
         const sorted = this.frameSamples.slice().sort((a, b) => a - b);
         const p95 = sorted[Math.floor(sorted.length * 0.95)] || 0;
         const info = this.renderer.info;
-        this.debugHud.textContent = `p95 ${p95.toFixed(1)}ms  draw ${info.render.drawCalls}  tris ${info.render.triangles}\n`
-            + `geo ${info.memory.geometries}  tex ${info.memory.textures}  quality ${this.quality}`;
+        const tts = this.audioPlayer && this.audioPlayer.stats;
+        const ttsLine = tts
+            ? `\ntts ${tts.chunks}ch ${tts.seconds.toFixed(1)}s done ${tts.done} gaps ${tts.gaps}`
+            : '';
+        this.debugHud.textContent = `p95 ${p95.toFixed(1)}ms  draw ${info.render.calls}  tris ${info.render.triangles}\n`
+            + `geo ${info.memory.geometries}  tex ${info.memory.textures}  quality ${this.quality}`
+            + ttsLine;
     }
 
     // One motivated light direction; its colour follows the time of day and

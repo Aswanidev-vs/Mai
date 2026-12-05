@@ -22,6 +22,9 @@ class AudioPlayer {
         this._activeSources = [];      // Track active sources for cleanup
         this._pcmWindows = [];         // Decoded PCM scheduled on the timeline (for getLevel)
         this._lastSourceEnd = null;    // Resolves when the last scheduled source ends
+
+        // TTS delivery counters surfaced in the F3 HUD.
+        this.stats = { chunks: 0, samples: 0, seconds: 0, done: 0, gaps: 0 };
     }
 
     init() {
@@ -81,6 +84,18 @@ class AudioPlayer {
     // event loop, allowing bursty WebSocket chunks to enter the queue out of order.
     queueChunk(pcmSource, sampleRate, done, muted, durationSeconds = 0) {
         if (!this.audioContext) this.init();
+        // Delivery counters for the F3 HUD: chunks that actually arrived,
+        // approximate audio seconds, `done` markers, and gaps where a chunk
+        // arrived after the queue had already run dry mid-utterance (the
+        // audible symptom of a dropped frame).
+        const samples = typeof pcmSource === 'string'
+            ? Math.floor(pcmSource.length * 0.75) / 2
+            : (pcmSource ? pcmSource.length : 0);
+        this.stats.chunks++;
+        this.stats.samples += samples;
+        this.stats.seconds += samples / (sampleRate || 24000);
+        if (done) this.stats.done++;
+        if (this.playing && this.queue.length === 0) this.stats.gaps++;
         this.queue.push({ pcmSource, sampleRate, done, muted: !!muted, durationSeconds: Number(durationSeconds) || 0 });
         if (!this._draining) {
             this._drainQueue();
