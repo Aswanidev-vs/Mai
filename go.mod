@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/free-llms-foundation/retrieval-go v0.0.0-20260811011700-d2ae47e7ab05
 	github.com/gen2brain/malgo v0.11.28
-	github.com/go-vgo/robotgo v1.3.8
+	github.com/go-vgo/robotgo v1.3.9
 	github.com/gorilla/websocket v1.5.3
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
@@ -13,7 +13,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/win v0.0.0-20260619195133-2d76c33a64c1
 	github.com/tggo/goSentencePiece v1.1.0
-	github.com/yalue/onnxruntime_go v1.27.0
+	github.com/yalue/onnxruntime_go v1.38.0
 	go.uber.org/goleak v1.3.0
 	gopkg.in/yaml.v3 v3.0.1
 )
