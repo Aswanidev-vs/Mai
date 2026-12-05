@@ -2862,11 +2862,13 @@ func publishASRTranscript(bus interfaces.EventBus, text string, final bool) {
 	})
 }
 
-// publishTTSAudioChunk encodes a single callback chunk and pushes it onto the
-// event bus so the bridge can forward it to the browser in real time. Muted
-// marks audio the browser plays at zero gain: the sound comes from the local
-// speakers and the tab only needs the same timeline for lip sync and the
-// speaking state.
+// publishTTSAudioChunk packs a single callback chunk as raw int16 little-endian
+// PCM and pushes it onto the event bus so the bridge can forward it to the
+// browser in real time. The payload is raw bytes rather than base64: the
+// publisher already runs on the TTS/audio thread, so the goal is to move the
+// remaining per-sample work (decode) off that thread entirely. Muted marks
+// audio the browser plays at zero gain: the sound comes from the local speakers
+// and the tab only needs the same timeline for lip sync and the speaking state.
 func publishTTSAudioChunk(bus interfaces.EventBus, samples []float32, sampleRate int, done bool, muted bool, durationSeconds ...float64) {
 	if bus == nil {
 		return
@@ -2875,9 +2877,9 @@ func publishTTSAudioChunk(bus interfaces.EventBus, samples []float32, sampleRate
 	if len(durationSeconds) > 0 && durationSeconds[0] > 0 {
 		duration = durationSeconds[0]
 	}
-	var encoded string
+	var pcm []byte
 	if len(samples) > 0 {
-		buf := make([]byte, len(samples)*2)
+		pcm = make([]byte, len(samples)*2)
 		for j, s := range samples {
 			if s > 1.0 {
 				s = 1.0
@@ -2885,16 +2887,15 @@ func publishTTSAudioChunk(bus interfaces.EventBus, samples []float32, sampleRate
 				s = -1.0
 			}
 			s16 := int16(s * 32767.0)
-			buf[j*2] = byte(s16 & 0xFF)
-			buf[j*2+1] = byte(s16 >> 8)
+			pcm[j*2] = byte(s16 & 0xFF)
+			pcm[j*2+1] = byte(s16 >> 8)
 		}
-		encoded = base64.StdEncoding.EncodeToString(buf)
 	}
 	bus.Publish(interfaces.Event{
 		Type:   "tts.audio.chunk",
 		Source: "main",
 		Payload: map[string]interface{}{
-			"audio":            encoded,
+			"pcm":              pcm,
 			"sample_rate":      sampleRate,
 			"done":             done,
 			"muted":            muted,

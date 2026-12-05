@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"log"
 	"time"
 
@@ -87,33 +86,29 @@ func (b *Bridge) subscribe(bus interfaces.EventBus) {
 	})
 
 	// TTS audio chunks → WS clients (browser-side lip sync; muted chunks are
-	// mirrored at zero gain when the speakers are local). Producers still hand
-	// us base64 PCM; only the wire changes to a binary frame.
+	// mirrored at zero gain when the speakers are local). Producers hand us raw
+	// int16 little-endian PCM; the bridge only adds the binary frame header, so
+	// no decode happens on the TTS/audio thread.
 	bus.Subscribe("tts.audio.chunk", func(event interfaces.Event) {
-		audio, _ := event.Payload["audio"].(string)
+		pcm, _ := event.Payload["pcm"].([]byte)
 		sampleRate, _ := event.Payload["sample_rate"].(int)
 		done, _ := event.Payload["done"].(bool)
 		muted, _ := event.Payload["muted"].(bool)
 		durationSeconds, _ := event.Payload["duration_seconds"].(float64)
 		// Skip empty non-done chunks, but always forward done signals
-		if audio == "" && !done {
-			return
-		}
-		pcm, err := base64.StdEncoding.DecodeString(audio)
-		if err != nil {
-			log.Printf("[BRIDGE] Bad TTS audio payload: %v", err)
+		if len(pcm) == 0 && !done {
 			return
 		}
 		if sampleRate == 0 {
 			sampleRate = 24000
 		}
-		b.hub.BroadcastBinary(encodeTTSChunkFrame(TTSChunkParams{
+		b.hub.BroadcastTTSChunk(encodeTTSChunkFrame(TTSChunkParams{
 			PCM:             pcm,
 			SampleRate:      sampleRate,
 			Done:            done,
 			Muted:           muted,
 			DurationSeconds: durationSeconds,
-		}))
+		}), done)
 	})
 
 	// Live ASR results → WS clients so the browser can render interim text
