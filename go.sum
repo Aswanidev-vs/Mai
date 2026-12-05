@@ -34,8 +34,8 @@ github.com/go-shiori/dom v0.0.0-20230515143342-73569d674e1c h1:wpkoddUomPfHiOziH
 github.com/go-shiori/dom v0.0.0-20230515143342-73569d674e1c/go.mod h1:oVDCh3qjJMLVUSILBRwrm+Bc6RNXGZYtoh9xdvf1ffM=
 github.com/go-shiori/go-readability v0.0.0-20251205110129-5db1dc9836f0 h1:A3B75Yp163FAIf9nLlFMl4pwIj+T3uKxfI7mbvvY2Ls=
 github.com/go-shiori/go-readability v0.0.0-20251205110129-5db1dc9836f0/go.mod h1:suxK0Wpz4BM3/2+z1mnOVTIWHDiMCIOGoKDCRumSsk0=
-github.com/go-vgo/robotgo v1.3.8 h1:Fq/OodB72k7twGViyeZwdbu7GehKHm0/euolAJ6yiT8=
-github.com/go-vgo/robotgo v1.3.8/go.mod h1:99DJRPR8HBMDY+lYkwTyrsLgFLAhI0VB5PaoOFYDcEs=
+github.com/go-vgo/robotgo v1.3.9 h1:vjQL4aFr+3aRTnrQqzlH9R97+/JQXTywPrHl6KaTwvU=
+github.com/go-vgo/robotgo v1.3.9/go.mod h1:99DJRPR8HBMDY+lYkwTyrsLgFLAhI0VB5PaoOFYDcEs=
 github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
 github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 github.com/gogs/chardet v0.0.0-20211120154057-b7413eaefb8f h1:3BSP1Tbs2djlpprl7wCLuiqMaUh5SJkkzI2gDs+FgLs=
