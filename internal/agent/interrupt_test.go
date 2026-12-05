@@ -9,28 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPolicyFor(t *testing.T) {
-	tests := []struct {
-		name            string
-		level           InterruptLevel
-		providerManaged bool
-		want            InterruptPolicy
-	}{
-		{"critical is hard", InterruptCritical, false, PolicyHard},
-		{"high is hard", InterruptHigh, false, PolicyHard},
-		{"normal is soft", InterruptNormal, false, PolicySoft},
-		{"low is soft", InterruptLow, false, PolicySoft},
-		{"provider owns critical", InterruptCritical, true, PolicyProviderManaged},
-		{"provider owns high", InterruptHigh, true, PolicyProviderManaged},
-		{"provider owns normal", InterruptNormal, true, PolicyProviderManaged},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, PolicyFor(tc.level, tc.providerManaged))
-		})
-	}
-}
-
 // With the state unset the manager silently accepts everything, which is what
 // made it inert: a HIGH interrupt arriving mid-answer must actually fire the
 // cancel callback.
@@ -121,79 +99,6 @@ func TestOrchestrator_PublishesSpeakingState(t *testing.T) {
 	o.endTTSTurn()
 	speaking, _ = o.interrupts.State()
 	assert.False(t, speaking)
-}
-
-func TestOrchestrator_SetPipelineState(t *testing.T) {
-	o := &Orchestrator{interrupts: NewInterruptManager()}
-
-	o.SetPipelineState(true, true)
-	speaking, processing := o.interrupts.State()
-	assert.True(t, speaking)
-	assert.True(t, processing)
-}
-
-func TestOrchestrator_HandleInterruptHard(t *testing.T) {
-	im := NewInterruptManager()
-	var got string
-	im.SetCallbacks(func(msg string) { got = msg }, nil)
-	im.SetState(true, true)
-	o := &Orchestrator{interrupts: im}
-
-	policy := o.HandleInterrupt("stop talking", false)
-
-	assert.Equal(t, PolicyHard, policy)
-	assert.Equal(t, "stop talking", got)
-	assert.False(t, o.softStop.Load())
-}
-
-func TestOrchestrator_HandleInterruptSoft(t *testing.T) {
-	im := NewInterruptManager()
-	im.SetCallbacks(func(string) { t.Error("soft interrupt must not fire the hard cancel callback") }, nil)
-	im.SetState(true, false)
-	o := &Orchestrator{interrupts: im}
-
-	policy := o.HandleInterrupt("mm-hmm", false)
-
-	assert.Equal(t, PolicySoft, policy)
-	assert.True(t, o.softStop.Load())
-	assert.Equal(t, 0, im.GetQueueSize())
-}
-
-func TestOrchestrator_HandleInterruptSoftWhileIdleIsInert(t *testing.T) {
-	o := &Orchestrator{interrupts: NewInterruptManager()}
-
-	policy := o.HandleInterrupt("mm-hmm", false)
-
-	assert.Equal(t, PolicySoft, policy)
-	assert.False(t, o.softStop.Load(), "nothing is playing, so there is nothing to stop")
-}
-
-func TestOrchestrator_HandleInterruptProviderManagedLeavesLocalStateAlone(t *testing.T) {
-	im := NewInterruptManager()
-	im.SetCallbacks(func(string) { t.Error("provider-managed interrupts are cancelled by the provider") }, nil)
-	im.SetState(true, true)
-	o := &Orchestrator{interrupts: im}
-
-	policy := o.HandleInterrupt("stop", true)
-
-	assert.Equal(t, PolicyProviderManaged, policy)
-	assert.False(t, o.softStop.Load())
-	assert.Equal(t, 0, im.GetQueueSize())
-}
-
-// The soft stop is one-shot and must reach the in-flight turn's cancel.
-func TestOrchestrator_StopAtBoundaryCancelsTurnOnce(t *testing.T) {
-	o := &Orchestrator{interrupts: NewInterruptManager()}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	o.setTurnCancel(cancel)
-	o.softStop.Store(true)
-
-	o.stopAtBoundary()
-	assert.Error(t, ctx.Err(), "a soft interrupt must stop the turn in flight")
-	assert.False(t, o.softStop.Load())
-
-	o.stopAtBoundary() // second call is a no-op, not a second cancel
 }
 
 // A finishing turn must not clear the cancel of the turn that replaced it.

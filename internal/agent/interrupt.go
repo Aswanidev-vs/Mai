@@ -77,35 +77,6 @@ func (im *InterruptManager) State() (speaking, processing bool) {
 	return im.isSpeaking, im.isProcessing
 }
 
-// InterruptPolicy is how an interruption is carried out, per
-// DUPLEX_IMPLEMENTATION_PLAN.md §8.4.
-type InterruptPolicy int
-
-const (
-	// PolicySoft finishes the sentence in flight, then stops generation.
-	PolicySoft InterruptPolicy = iota
-	// PolicyHard stops playback and cancels generation immediately.
-	PolicyHard
-	// PolicyProviderManaged leaves cancellation and truncation to the realtime
-	// session, which owns its own response lifecycle.
-	PolicyProviderManaged
-)
-
-// PolicyFor maps a classified utterance onto an interruption policy. The
-// level alone decides: HIGH and above is the existing hard barge-in gate,
-// which the plan keeps as the safe default, and everything below it is a
-// backchannel or short correction.
-func PolicyFor(level InterruptLevel, providerManaged bool) InterruptPolicy {
-	switch {
-	case providerManaged:
-		return PolicyProviderManaged
-	case level >= InterruptHigh:
-		return PolicyHard
-	default:
-		return PolicySoft
-	}
-}
-
 func (im *InterruptManager) CanInterrupt(level InterruptLevel) bool {
 	im.mu.RLock()
 	defer im.mu.RUnlock()

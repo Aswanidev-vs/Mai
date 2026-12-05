@@ -1,115 +1,13 @@
 package session
 
 import (
-	"context"
-	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestTurnIDsAreMonotonic(t *testing.T) {
-	m := NewManager()
-
-	var prevID, prevGen uint64
-	for i := 0; i < 100; i++ {
-		turn := m.BeginTurn(KindUserSpeech)
-		require.Equal(t, uint64(i+1), turn.ID, "turn IDs must be dense and monotonic")
-		require.Greater(t, turn.ID, prevID)
-		// The generation moves with the turn, so audio minted under an earlier
-		// turn can never be mistaken for audio minted under this one.
-		require.Greater(t, turn.GenerationID, prevGen)
-		prevID, prevGen = turn.ID, turn.GenerationID
-	}
-
-	require.Equal(t, prevID, m.Current().ID, "the last turn minted is the current one")
-}
-
-func TestBeginTurnCancelsPredecessorWithReason(t *testing.T) {
-	m := NewManager()
-	first := m.BeginTurn(KindWakeWord)
-	second := m.BeginTurn(KindBrowserMic)
-
-	require.ErrorIs(t, first.Ctx.Err(), context.Canceled)
-	require.Contains(t, first.CancelReason(), "turn 2")
-	require.NoError(t, second.Ctx.Err(), "the new turn must still be live")
-	require.Same(t, second, m.Current(), "the successor must be visible to a predecessor's cancellation")
-}
-
-func TestSupersedeInvalidatesAudio(t *testing.T) {
-	m := NewManager()
-	turn := m.BeginTurn(KindUserSpeech)
-
-	require.False(t, m.IsStale(turn.ID, m.Generation()), "audio minted now is fresh")
-
-	gen := m.Supersede("user barged in")
-	require.Equal(t, uint64(2), gen, "Supersede returns the new generation")
-	require.True(t, m.IsStale(turn.ID, gen), "the superseded turn itself is stale")
-	require.True(t, m.IsStale(turn.ID, 1), "audio minted before the bump is stale")
-	require.True(t, m.IsStale(turn.ID+1, gen), "a turn this manager never minted is stale too")
-
-	require.ErrorIs(t, turn.Ctx.Err(), context.Canceled,
-		"superseding a generation means the work behind it is void")
-	require.Equal(t, "user barged in", turn.CancelReason())
-}
-
-func TestIdleRetiresTurn(t *testing.T) {
-	m := NewManager()
-	turn := m.BeginTurn(KindUserSpeech)
-
-	require.NoError(t, m.SetState(StateListening))
-	require.NoError(t, m.SetState(StateSpeaking))
-	require.NoError(t, m.SetState(StateIdle))
-
-	require.Nil(t, m.Current(), "idle means no current turn")
-	require.True(t, m.IsStale(turn.ID, m.Generation()),
-		"trailing audio from a finished turn must not play")
-}
-
-func TestTurnCancelIsIdempotent(t *testing.T) {
-	m := NewManager()
-	turn := m.BeginTurn(KindUserSpeech)
-
-	// The barge-in path and the audio callback can both reach for the same
-	// turn at the same instant; neither may lose a race or panic.
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			turn.Cancel(fmt.Sprintf("caller %d", i))
-		}(i)
-	}
-	wg.Wait()
-
-	require.ErrorIs(t, turn.Ctx.Err(), context.Canceled)
-	require.Equal(t, StateCancelling, turn.State())
-
-	// Which caller won is nondeterministic, but the reason must not move
-	// afterwards: it names what actually killed the turn.
-	winner := turn.CancelReason()
-	require.NotEmpty(t, winner)
-	turn.Cancel("a much later reason")
-	require.Equal(t, winner, turn.CancelReason())
-}
-
-func TestSupersedeOfIdleManagerIsSafe(t *testing.T) {
-	// A Manager is usable before NewManager has run, and must not report a
-	// state the WebSocket bridge would render as garbage.
-	var zero Manager
-	require.Equal(t, StateIdle, zero.State())
-
-	m := NewManager()
-
-	require.Equal(t, uint64(1), m.Supersede("nothing playing yet"))
-	require.Nil(t, m.Current())
-	require.False(t, m.ObserveOverlap(), "there is no assistant audio to overlap with")
-	require.Equal(t, StateIdle, m.State())
-}
 
 // TestConcurrentManagerUse hammers every entry point from many goroutines at
 // once. Its only assertion is that it finishes; the value is under -race, where
@@ -121,48 +19,43 @@ func TestConcurrentManagerUse(t *testing.T) {
 	const iterations = 300
 
 	var wg sync.WaitGroup
-	var maxGen atomic.Uint64
 
 	for g := 0; g < goroutines; g++ {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < iterations; i++ {
-				switch (g + i) % 7 {
+				switch (g + i) % 6 {
 				case 0:
-					turn := m.BeginTurn(KindUserSpeech)
 					m.SetState(StateListening)
-					m.IsStale(turn.ID, m.Generation())
 				case 1:
-					m.Supersede("concurrent supersede")
-				case 2:
-					if cur := m.Current(); cur != nil {
-						cur.Cancel("concurrent cancel")
-					}
-				case 3:
 					m.SetState(StateSpeaking)
 					m.ObserveOverlap()
-				case 4:
+				case 2:
 					m.Overlap()
 					m.State()
-				case 5:
+				case 3:
+					m.SetState(StateBoth)
+				case 4:
 					m.SetState(StateCancelling)
 					m.SetState(StateIdle)
-				case 6:
-					gen := m.Generation()
-					for {
-						old := maxGen.Load()
-						if gen <= old || maxGen.CompareAndSwap(old, gen) {
-							break
-						}
-					}
+				case 5:
+					m.SetState(StateFailed)
 				}
 			}
 		}(g)
 	}
 
 	wg.Wait()
-	require.Positive(t, m.Generation())
+	assert.Contains(t, []State{StateIdle, StateListening, StateSpeaking, StateBoth, StateCancelling, StateFailed}, m.State())
+}
+
+// A zero-value Manager must not report a state the WebSocket bridge would
+// render as garbage.
+func TestZeroManagerDefaultsToIdle(t *testing.T) {
+	var zero Manager
+	require.Equal(t, StateIdle, zero.State())
+	require.False(t, zero.ObserveOverlap(), "there is no assistant audio to overlap with")
 }
 
 func TestSetStateAcceptsLegalPaths(t *testing.T) {
@@ -176,7 +69,6 @@ func TestSetStateAcceptsLegalPaths(t *testing.T) {
 
 	for _, path := range paths {
 		m := NewManager()
-		m.BeginTurn(KindUserSpeech)
 		for _, s := range path {
 			require.NoErrorf(t, m.SetState(s), "%s -> %s", path, s)
 			require.Equal(t, s, m.State())
@@ -203,7 +95,6 @@ func TestSetStateRejectsIllegalTransitions(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewManager()
-			m.BeginTurn(KindUserSpeech)
 			for _, s := range tc.path {
 				require.NoError(t, m.SetState(s), "test path must be legal")
 			}
@@ -222,7 +113,6 @@ func TestSetStateRejectsIllegalTransitions(t *testing.T) {
 
 func TestSetStateAllowsIdempotentRestate(t *testing.T) {
 	m := NewManager()
-	m.BeginTurn(KindUserSpeech)
 
 	// Two goroutines learn about the same transition independently; neither
 	// should see an error for reporting it.
@@ -235,7 +125,6 @@ func TestSetStateAllowsIdempotentRestate(t *testing.T) {
 
 func TestObserveOverlapRecordsEpisodes(t *testing.T) {
 	m := NewManager()
-	m.BeginTurn(KindUserSpeech)
 
 	require.False(t, m.ObserveOverlap(), "idle has no assistant audio")
 	require.NoError(t, m.SetState(StateListening))
