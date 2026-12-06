@@ -187,6 +187,9 @@ type companionState struct {
 	envelopes []lipEnvelope
 	viseme    string
 	mouthOpen float32
+	// lastVisemeLog suppresses repeat lines; the acceptance run uses the
+	// transitions to prove the mouth follows live speech.
+	lastVisemeLog string
 
 	poseNow, poseTarget euler
 	reaction            string
@@ -236,6 +239,15 @@ func (c *companionState) update(dt float32) {
 	}
 	c.emo.update(dt, c.speaking)
 	c.viseme, c.mouthOpen = c.lip.update(dt)
+	if c.logEvents && c.viseme != c.lastVisemeLog {
+		shape := c.viseme
+		if shape == "" {
+			shape = "closed"
+		}
+		fmt.Printf("[LIP] viseme=%s open=%.2f energy=%.2f windows=%d\n",
+			shape, c.mouthOpen, c.lip.energy, len(c.lip.windows))
+		c.lastVisemeLog = c.viseme
+	}
 
 	// Smooth the head toward its status pose; a running reaction layers on top.
 	step := emotionBlendRate * dt
@@ -319,6 +331,19 @@ func (c *companionState) handleEvent(ev bridgeEvent) {
 		if json.Unmarshal(ev.params, &p) != nil {
 			return
 		}
+		// The core also publishes the whole reply with done=true before the
+		// streaming TTS path starts (legacy transcript path). That is not a
+		// sentence playback marker: starting lip-sync on it animates the mouth
+		// while she is still idle and then restarts when the real sentence
+		// arrives. A sentence starts only on done=false; an empty done=true
+		// closes the turn.
+		if p.Done {
+			if p.Text == "" {
+				c.lip.stop()
+				c.viseme, c.mouthOpen = "", 0
+			}
+			return
+		}
 		if p.Text == "" {
 			return
 		}
@@ -333,6 +358,10 @@ func (c *companionState) handleEvent(ev bridgeEvent) {
 		}
 		c.lip.start(p.Text, dur, windows)
 		c.viseme, c.mouthOpen = "", 0
+		c.lastVisemeLog = "\x00" // force the first shape of this sentence to log
+		if c.logEvents {
+			fmt.Printf("[LIP] start %q dur=%.2fs windows=%d\n", p.Text, c.lip.duration, len(c.lip.windows))
+		}
 
 	case evTTS:
 		if ev.tts == nil {
@@ -392,22 +421,44 @@ func (c *companionState) SetLipSync(text string, duration float32) {
 // addTTSChunk folds a binary chunk into the current sentence's envelope.
 func (c *companionState) addTTSChunk(f ttsFrame) {
 	if f.Duration > 0 {
-		// A different duration means a new sentence was synthesized while the
-		// previous one's envelope is still open.
-		if c.env.active() && absf(c.env.duration-float32(f.Duration)) > 0.02 {
-			c.finishEnvelope()
+		live := false
+		if c.lip.active {
+			// chat.response is published when the sentence starts and the PCM
+			// is published while it plays, so the common case is a chunk that
+			// belongs to the sentence already on screen. Measured loudness is
+			// folded in as it arrives instead of being filed away for the next
+			// sentence.
+			first := c.lip.awaitingEnergy
+			live = c.lip.appendLive(float32(f.Duration), pcmEnergyWindows(f.PCM, f.SampleRate))
+			if live && first && c.logEvents {
+				fmt.Printf("[LIP] measured sentence dur=%.2fs windows=%d\n", f.Duration, len(c.lip.windows))
+			}
 		}
-		if !c.env.active() {
-			c.env.reset(f.SampleRate, float32(f.Duration))
-		}
-		if c.env.add(f.PCM, f.SampleRate, float32(f.Duration)) {
-			c.finishEnvelope()
+		if !live {
+			// No sentence is playing (or it already had a prefetched
+			// envelope): collect this PCM for the next chat.response.
+			c.collectEnvelope(f)
 		}
 	}
 	if f.Done {
 		// End of the turn: stop the mouth even if the sentence clock runs long.
 		c.lip.stop()
 		c.viseme, c.mouthOpen = "", 0
+	}
+}
+
+// collectEnvelope accumulates a prefetched sentence into a pending envelope.
+func (c *companionState) collectEnvelope(f ttsFrame) {
+	// A different duration means a new sentence was synthesized while the
+	// previous one's envelope is still open.
+	if c.env.active() && absf(c.env.duration-float32(f.Duration)) > 0.02 {
+		c.finishEnvelope()
+	}
+	if !c.env.active() {
+		c.env.reset(f.SampleRate, float32(f.Duration))
+	}
+	if c.env.add(f.PCM, f.SampleRate, float32(f.Duration)) {
+		c.finishEnvelope()
 	}
 }
 

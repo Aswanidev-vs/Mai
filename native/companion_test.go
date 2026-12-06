@@ -100,6 +100,86 @@ func TestCompanionTTSEnvelopeIsBoundToSentence(t *testing.T) {
 	}
 }
 
+func TestCompanionLegacyCompletionDoesNotStartLip(t *testing.T) {
+	c := newCompanionState(nil)
+	// The core publishes the full reply once with done=true before streaming.
+	c.handleEvent(ev(evChat, `{"text":"The whole reply.","done":true}`))
+	if c.lip.active {
+		t.Fatal("done=true transcript completion started lip sync")
+	}
+	c.handleEvent(ev(evPhase, `{"phase":"speaking"}`))
+	c.handleEvent(ev(evChat, `{"text":"A real sentence.","done":false}`))
+	if !c.lip.active {
+		t.Fatal("done=false sentence did not start lip sync")
+	}
+	c.handleEvent(ev(evChat, `{"text":"","done":true}`))
+	if c.lip.active {
+		t.Fatal("empty done=true did not close the mouth")
+	}
+}
+
+func TestCompanionLiveTTSFeedsPlayingSentence(t *testing.T) {
+	c := newCompanionState(nil)
+	c.handleEvent(ev(evPhase, `{"phase":"speaking"}`))
+	// The core sends chat.response first, then PCM while the sentence plays.
+	c.handleEvent(ev(evChat, `{"text":"Hello there","done":false}`))
+	if !c.lip.active {
+		t.Fatal("chat.response did not start lip sync")
+	}
+	for i := 0; i < 5; i++ {
+		c.addTTSChunk(ttsFrame{SampleRate: 1000, Duration: 1.0, PCM: sinePCM(200, 0.6)})
+	}
+	if c.env.active() {
+		t.Fatal("live PCM was filed as a pending envelope instead of feeding the playing sentence")
+	}
+	if c.lip.duration != 1.0 {
+		t.Fatalf("lip duration = %v, want the measured 1.0s", c.lip.duration)
+	}
+	if len(c.lip.windows) != 25 {
+		t.Fatalf("live windows = %d, want 25", len(c.lip.windows))
+	}
+	opened := false
+	for i := 0; i < 60; i++ {
+		c.update(1.0 / 60.0)
+		if c.viseme != "" && c.mouthOpen > 0 {
+			opened = true
+		}
+	}
+	if !opened {
+		t.Fatal("mouth never opened on live-measured speech")
+	}
+}
+
+func TestCompanionLiveEnvelopeResetsPerSentence(t *testing.T) {
+	c := newCompanionState(nil)
+	c.handleEvent(ev(evPhase, `{"phase":"speaking"}`))
+	c.handleEvent(ev(evChat, `{"text":"Ah","done":false}`))
+	for i := 0; i < 5; i++ {
+		c.addTTSChunk(ttsFrame{SampleRate: 1000, Duration: 1.0, PCM: make([]byte, 400)})
+	}
+	for _, w := range c.lip.windows {
+		if w != 0 {
+			t.Fatalf("silent sentence window = %v", w)
+		}
+	}
+	c.handleEvent(ev(evPhase, `{"phase":"idle"}`))
+	c.addTTSChunk(ttsFrame{Done: true})
+
+	c.handleEvent(ev(evPhase, `{"phase":"speaking"}`))
+	c.handleEvent(ev(evChat, `{"text":"Ah","done":false}`))
+	for i := 0; i < 5; i++ {
+		c.addTTSChunk(ttsFrame{SampleRate: 1000, Duration: 1.0, PCM: sinePCM(200, 0.6)})
+	}
+	if len(c.lip.windows) != 25 {
+		t.Fatalf("second sentence windows = %d, want 25 (no leak from the first)", len(c.lip.windows))
+	}
+	for _, w := range c.lip.windows {
+		if w < 0.3 {
+			t.Fatalf("second sentence window = %v, contaminated by the silent sentence", w)
+		}
+	}
+}
+
 func TestCompanionPresenceRestoresState(t *testing.T) {
 	c := newCompanionState(nil)
 	c.handleEvent(ev(evPresence, `{"phase":"thinking","emotion":"sad","intensity":0.6}`))

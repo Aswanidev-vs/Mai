@@ -130,6 +130,19 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 
 	// 6. Desktop physics (only when -physics is on).
 	if r.body != nil {
+		// The drag checks deliberately throw the window far from its start,
+		// possibly below the screen floor. Reset to a grounded spot so the
+		// walk/jump checks exercise locomotion instead of a recovery fall.
+		bounds := desktopBounds()
+		r.body.Feet = Vec2{X: 400, Y: bounds[3]}
+		r.body.Vel = Vec2{}
+		r.body.Grounded = true
+		r.body.Surface = nil
+		r.body.Grabbed = false
+		r.body.Walking = false
+		r.body.Jumping = false
+		tl := r.body.WindowTopLeft()
+		w.moveTo(int32(tl.X), int32(tl.Y))
 		stepFrame := func() {
 			r.handleInput(1.0 / 60.0)
 			r.body.Step(1.0/60.0, nil, desktopBounds())
@@ -137,13 +150,18 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 		}
 		startX := r.body.Feet.X
 		w.sendMessage(wmKeyDown, vkRight, 0)
-		for i := 0; i < 30; i++ {
+		// The crossfade lasts 0.25 s; sample it before it finishes, then keep
+		// walking long enough to prove the body actually moved.
+		for i := 0; i < 5; i++ {
+			stepFrame()
+		}
+		check("walk clip selected with a crossfade", r.idle.clip == r.walkClip && r.fadeLeft > 0,
+			fmt.Sprintf("clip match=%v fade=%f", r.idle.clip == r.walkClip, r.fadeLeft))
+		for i := 0; i < 25; i++ {
 			stepFrame()
 		}
 		check("arrow key walks right", r.body.Feet.X > startX+5, fmt.Sprintf("%f -> %f", startX, r.body.Feet.X))
 		check("walking state", r.body.AnimationState() == "walk", r.body.AnimationState())
-		check("walk clip selected with a crossfade", r.idle.clip == r.walkClip && r.fadeLeft > 0,
-			fmt.Sprintf("clip match=%v fade=%f", r.idle.clip == r.walkClip, r.fadeLeft))
 		w.sendMessage(wmKeyUp, vkRight, 0)
 		stepFrame()
 

@@ -288,6 +288,13 @@ type lipSyncer struct {
 	active   bool
 	windows  []float32
 	energy   float32
+
+	// The core publishes chat.response when a sentence starts and the PCM
+	// while it plays, so the first sentence usually has no measured envelope
+	// at start. awaitingEnergy marks that state; liveEnergy records that the
+	// envelope is being appended chunk by chunk rather than prefetched.
+	awaitingEnergy bool
+	liveEnergy     bool
 }
 
 // start begins lip-sync for a sentence. env may be nil when the PCM has not
@@ -306,6 +313,8 @@ func (l *lipSyncer) start(text string, duration float32, env []float32) {
 	l.windows = env
 	l.energy = 0.72 // neutral starting energy for envelopes that are missing
 	l.active = true
+	l.awaitingEnergy = len(env) == 0
+	l.liveEnergy = false
 }
 
 func (l *lipSyncer) stop() {
@@ -314,6 +323,62 @@ func (l *lipSyncer) stop() {
 	l.segs = nil
 	l.windows = nil
 	l.energy = 0
+	l.awaitingEnergy = false
+	l.liveEnergy = false
+}
+
+// appendLive folds PCM that arrived while the sentence is already playing into
+// its envelope. It returns false when the sentence was started from a
+// prefetched envelope (so the chunk belongs to the next sentence) or when no
+// lip-sync is active.
+func (l *lipSyncer) appendLive(duration float32, windows []float32) bool {
+	if !l.active {
+		return false
+	}
+	if !l.liveEnergy && !l.awaitingEnergy {
+		return false
+	}
+	if l.awaitingEnergy {
+		// The first chunk carries the sentence's real duration, which is more
+		// accurate than the text estimate used before the audio arrived.
+		if duration > 0 {
+			l.duration = duration
+		}
+		l.awaitingEnergy = false
+		l.liveEnergy = true
+	}
+	if len(windows) > 0 {
+		l.windows = append(l.windows, windows...)
+	}
+	return true
+}
+
+// pcmEnergyWindows converts int16 little-endian PCM into 40 ms RMS windows on
+// the same scale as envelopeBuilder. A trailing partial window is dropped;
+// live TTS chunks are whole multiples of the window, and dropping keeps the
+// windows aligned with playback time.
+func pcmEnergyWindows(pcm []byte, rate int) []float32 {
+	if rate <= 0 || len(pcm) < 2 {
+		return nil
+	}
+	cap := int(float64(rate) * envelopeWindowSeconds)
+	if cap < 1 {
+		cap = 1
+	}
+	var out []float32
+	var sum float64
+	n := 0
+	for i := 0; i+1 < len(pcm); i += 2 {
+		s := int16(uint16(pcm[i]) | uint16(pcm[i+1])<<8)
+		v := float64(s) / 32768.0
+		sum += v * v
+		n++
+		if n >= cap {
+			out = append(out, clamp01(float32(math.Sqrt(sum/float64(n)))*4.0))
+			sum, n = 0, 0
+		}
+	}
+	return out
 }
 
 // update advances the timeline and returns the mouth expression and openness.
@@ -333,13 +398,17 @@ func (l *lipSyncer) update(dt float32) (string, float32) {
 	}
 	target := l.energy
 	if len(l.windows) > 0 {
-		idx := int(phase * float32(len(l.windows)))
+		// Index by playback time, not by the number of windows received so
+		// far: live chunks extend the slice while the sentence is already
+		// playing, so a fraction of the total would lag behind the voice.
+		idx := int(l.elapsed / envelopeWindowSeconds)
 		if idx >= len(l.windows) {
 			idx = len(l.windows) - 1
 		}
-		if idx >= 0 {
-			target = l.windows[idx]
+		if idx < 0 {
+			idx = 0
 		}
+		target = l.windows[idx]
 	}
 	// Fast attack, slower release: mouths open quickly and close gently.
 	rate := float32(0.06)
