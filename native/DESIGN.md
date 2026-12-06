@@ -226,8 +226,9 @@ will track each feature as implemented / partial / unsupported.
 MToon is a toon BRDF with a small, fixed feature set; the plan is a dedicated
 GLSL fragment shader:
 
-- Base color texture * shade color, with `shadingToony` controlling the
-  ramp: `mix(shade, lit, smoothstep(0, 1, (N.L * 0.5 + 0.5 + toony) * (1 + toony)))`.
+- Base color texture * base color factor; shade color factor * shade
+  multiply texture on the shadow side. `shadingToony` sets the ramp width the
+  way three-vrm does: `linearstep(-f, f, N.L + shift)` with `f = 1 - toony`.
 - Matcap (`matcapFactor * matcapTexture`) added after shading.
 - Rim lighting: `rimFactor * pow(1 - saturate(N.V), rimFresnelPower) * smoothstep(...)`.
 - Emission, outline (inverted hull pass with `outlineWidthMode` world/screen),

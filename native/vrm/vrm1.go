@@ -150,15 +150,22 @@ func sortedExpressionNames(m map[string]vrm1Expression) []string {
 	return names
 }
 
+// textureRef is a glTF textureInfo reference (index only; UV transforms are
+// not applied yet).
+type textureRef struct {
+	Index int `json:"index"`
+}
+
 // MToon 1.0 extension subset. Defaults follow the VRMC_materials_mtoon schema.
 type mtoon1Extension struct {
-	ShadeColorFactor                []float32 `json:"shadeColorFactor"`
-	ShadingToonyFactor              *float32  `json:"shadingToonyFactor"`
-	ShadingShiftFactor              *float32  `json:"shadingShiftFactor"`
-	ParametricRimColorFactor        []float32 `json:"parametricRimColorFactor"`
-	ParametricRimFresnelPowerFactor *float32  `json:"parametricRimFresnelPowerFactor"`
-	OutlineWidthFactor              *float32  `json:"outlineWidthFactor"`
-	OutlineColorFactor              []float32 `json:"outlineColorFactor"`
+	ShadeColorFactor                []float32   `json:"shadeColorFactor"`
+	ShadeMultiplyTexture            *textureRef `json:"shadeMultiplyTexture"`
+	ShadingToonyFactor              *float32    `json:"shadingToonyFactor"`
+	ShadingShiftFactor              *float32    `json:"shadingShiftFactor"`
+	ParametricRimColorFactor        []float32   `json:"parametricRimColorFactor"`
+	ParametricRimFresnelPowerFactor *float32    `json:"parametricRimFresnelPowerFactor"`
+	OutlineWidthFactor              *float32    `json:"outlineWidthFactor"`
+	OutlineColorFactor              []float32   `json:"outlineColorFactor"`
 }
 
 func parseMToon1(raw json.RawMessage) (*MToon, error) {
@@ -167,18 +174,22 @@ func parseMToon1(raw json.RawMessage) (*MToon, error) {
 		return nil, fmt.Errorf("parse VRMC_materials_mtoon: %w", err)
 	}
 	m := &MToon{
-		ShadeColorFactor: [3]float32{1, 1, 1},
-		ShadingToony:     0.9,
-		ShadingShift:     0,
-		RimColorFactor:   [3]float32{0, 0, 0},
-		RimFresnelPower:  5,
-		OutlineWidth:     0,
-		OutlineColor:     [3]float32{0, 0, 0},
+		ShadeColorFactor:     [3]float32{1, 1, 1},
+		ShadeMultiplyTexture: -1,
+		ShadingToony:         0.9,
+		ShadingShift:         0,
+		RimColorFactor:       [3]float32{0, 0, 0},
+		RimFresnelPower:      5,
+		OutlineWidth:         0,
+		OutlineColor:         [3]float32{0, 0, 0},
 	}
 	if v := ext.ShadeColorFactor; len(v) == 3 {
 		m.ShadeColorFactor = [3]float32{v[0], v[1], v[2]}
 	} else if len(v) != 0 {
 		return nil, fmt.Errorf("shadeColorFactor has %d components, want 3", len(v))
+	}
+	if ext.ShadeMultiplyTexture != nil {
+		m.ShadeMultiplyTexture = ext.ShadeMultiplyTexture.Index
 	}
 	if v := ext.ParametricRimColorFactor; len(v) == 3 {
 		m.RimColorFactor = [3]float32{v[0], v[1], v[2]}

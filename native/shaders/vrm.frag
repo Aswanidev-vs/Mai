@@ -10,6 +10,7 @@ layout(location = 1) in vec3 fragNormal;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 1, binding = 0) uniform sampler2D baseColorTex;
+layout(set = 1, binding = 1) uniform sampler2D shadeMultiplyTex;
 
 layout(push_constant) uniform Material
 {
@@ -37,13 +38,18 @@ void main()
     }
 
     vec3 N = normalize(fragNormal);
-    float ndl = dot(N, normalize(LIGHT_DIR)) * 0.5 + 0.5;
+    float dotNL = clamp(dot(N, normalize(LIGHT_DIR)), -1.0, 1.0);
 
-    // MToon's toon ramp: shift the terminator, then widen the transition by
-    // shadingToony (0 = smooth, 1 = hard step).
-    float toony = mat.shadeColor.w;
-    float lit = smoothstep(0.0, 1.0, (ndl + mat.params.x) * (1.0 + toony) - toony);
+    // MToon's toon ramp: a linearstep of width (1 - toony) around the
+    // terminator, shifted by shadingShift. Ported from three-vrm's
+    // getShading() so the native ramp matches the reference renderer.
+    float feather = max(1.0 - mat.shadeColor.w, 0.001);
+    float lit = clamp((dotNL + mat.params.x + feather) / (2.0 * feather), 0.0, 1.0);
 
-    vec3 color = mix(mat.shadeColor.rgb, base.rgb, lit);
+    // MToon shade color is a tint over the shade multiply texture; using the
+    // factor alone paints white whenever the asset leaves the factor at 1 and
+    // relies on the texture for its shading.
+    vec3 shade = mat.shadeColor.rgb * texture(shadeMultiplyTex, fragUV).rgb;
+    vec3 color = mix(shade, base.rgb, lit);
     outColor = vec4(color, alpha);
 }

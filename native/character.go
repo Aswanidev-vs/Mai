@@ -39,13 +39,14 @@ type characterTexture struct {
 }
 
 type characterMaterial struct {
-	BaseColor   [4]float32
-	Shade       [3]float32
-	Toony       float32
-	Shift       float32
-	AlphaCutoff float32
-	AlphaMode   int // 0 = OPAQUE, 1 = MASK, 2 = BLEND
-	Texture     int // index into characterData.Textures, -1 = none
+	BaseColor    [4]float32
+	Shade        [3]float32
+	Toony        float32
+	Shift        float32
+	AlphaCutoff  float32
+	AlphaMode    int // 0 = OPAQUE, 1 = MASK, 2 = BLEND
+	Texture      int // index into characterData.Textures, -1 = none
+	ShadeTexture int // MToon shadeMultiplyTexture, index into Textures, -1 = none
 }
 
 type characterMesh struct {
@@ -339,6 +340,7 @@ func (r *renderer) initCharacter(data *characterData) error {
 	}
 	if c.setLayout1, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
 		{Binding: 0, Type: vk.DescriptorCombinedImageSampler, Count: 1, Stages: vk.ShaderStageFragment},
+		{Binding: 1, Type: vk.DescriptorCombinedImageSampler, Count: 1, Stages: vk.ShaderStageFragment},
 	}); err != nil {
 		return err
 	}
@@ -395,7 +397,7 @@ func (r *renderer) initCharacter(data *characterData) error {
 	// ── Descriptor pool: frame sets + material sets ──
 	pool, err := r.device.CreateDescriptorPool(uint32(framesInFlight+len(data.Materials)), map[vk.DescriptorType]uint32{
 		vk.DescriptorUniformBuffer:        2 * framesInFlight,
-		vk.DescriptorCombinedImageSampler: uint32(len(data.Materials)),
+		vk.DescriptorCombinedImageSampler: 2 * uint32(len(data.Materials)),
 	})
 	if err != nil {
 		return err
@@ -428,7 +430,7 @@ func (r *renderer) initCharacter(data *characterData) error {
 		r.device.UpdateBufferDescriptor(c.sets0[i], 1, vk.DescriptorUniformBuffer, c.boneUBOs[i].Buffer, 0, bonesSize)
 	}
 
-	// ── Material sets: base color texture ──
+	// ── Material sets: base color + shade multiply textures ──
 	c.sets1 = make([]vk.DescriptorSet, len(data.Materials))
 	for i, m := range data.Materials {
 		if c.sets1[i], err = r.device.AllocateDescriptorSet(pool, c.setLayout1); err != nil {
@@ -439,6 +441,11 @@ func (r *renderer) initCharacter(data *characterData) error {
 			view = c.views[m.Texture]
 		}
 		r.device.UpdateImageDescriptor(c.sets1[i], 0, view, c.sampler)
+		shadeView := c.whiteView
+		if m.ShadeTexture >= 0 && m.ShadeTexture < len(c.views) {
+			shadeView = c.views[m.ShadeTexture]
+		}
+		r.device.UpdateImageDescriptor(c.sets1[i], 1, shadeView, c.sampler)
 	}
 
 	// ── Geometry ──

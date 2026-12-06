@@ -201,12 +201,16 @@ func applyVRM0Material(mat *Material, mp vrm0Material, textureCount int) {
 		return
 	}
 	m := &MToon{
-		ShadeColorFactor: [3]float32{0.97, 0.81, 0.86},
-		ShadingToony:     0.9,
-		RimFresnelPower:  1,
+		ShadeColorFactor:     [3]float32{0.97, 0.81, 0.86},
+		ShadeMultiplyTexture: -1,
+		ShadingToony:         0.9,
+		RimFresnelPower:      1,
 	}
 	if v := mp.VectorProperties["_ShadeColor"]; len(v) >= 3 {
 		m.ShadeColorFactor = [3]float32{v[0], v[1], v[2]}
+	}
+	if idx, ok := mp.TextureProperties["_ShadeTexture"]; ok && idx >= 0 && idx < textureCount {
+		m.ShadeMultiplyTexture = idx
 	}
 	if f, ok := mp.FloatProperties["_ShadeShift"]; ok {
 		m.ShadingShift = f

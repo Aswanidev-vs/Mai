@@ -38,11 +38,12 @@ func loadCharacter(path string) (*characterData, error) {
 	// subset understands.
 	for _, m := range doc.Materials {
 		cm := characterMaterial{
-			BaseColor:   m.BaseColorFactor,
-			Shade:       [3]float32{0.6, 0.6, 0.65},
-			Toony:       0.9,
-			AlphaCutoff: m.AlphaCutoff,
-			Texture:     -1,
+			BaseColor:    m.BaseColorFactor,
+			Shade:        [3]float32{0.6, 0.6, 0.65},
+			Toony:        0.9,
+			AlphaCutoff:  m.AlphaCutoff,
+			Texture:      -1,
+			ShadeTexture: -1,
 		}
 		switch m.AlphaMode {
 		case "MASK":
@@ -57,6 +58,9 @@ func loadCharacter(path string) (*characterData, error) {
 			cm.Shade = m.MToon.ShadeColorFactor
 			cm.Toony = m.MToon.ShadingToony
 			cm.Shift = m.MToon.ShadingShift
+			if idx := m.MToon.ShadeMultiplyTexture; idx >= 0 && idx < len(doc.Textures) {
+				cm.ShadeTexture = doc.Textures[idx].Image
+			}
 		}
 		if m.AlphaMode == "MASK" && cm.AlphaCutoff == 0 {
 			cm.AlphaCutoff = 0.5

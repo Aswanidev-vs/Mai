@@ -80,12 +80,15 @@ type Material struct {
 // MToon holds the subset of MToon parameters the native renderer consumes.
 type MToon struct {
 	ShadeColorFactor [3]float32
-	ShadingToony     float32
-	ShadingShift     float32
-	RimColorFactor   [3]float32
-	RimFresnelPower  float32
-	OutlineWidth     float32
-	OutlineColor     [3]float32
+	// ShadeMultiplyTexture is a glTF texture index into Document.Textures,
+	// -1 when the material has none.
+	ShadeMultiplyTexture int
+	ShadingToony         float32
+	ShadingShift         float32
+	RimColorFactor       [3]float32
+	RimFresnelPower      float32
+	OutlineWidth         float32
+	OutlineColor         [3]float32
 }
 
 // Texture references an image and a sampler by index; -1 means none.

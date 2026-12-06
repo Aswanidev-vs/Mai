@@ -468,7 +468,7 @@ func (r *renderer) draw(angle float32) error {
 	}
 	if r.offscreen {
 		// Offscreen targets are single-shot: submit, wait, read back.
-		if err := r.recordAndSubmit(r.framebuffers[0], r.cmds[0], angle, 0, 0); err != nil {
+		if err := r.recordAndSubmit(r.framebuffers[0], r.cmds[0], 0, angle, 0, 0); err != nil {
 			return err
 		}
 		if err := r.queue.WaitIdle(); err != nil {
@@ -513,7 +513,7 @@ func (r *renderer) draw(angle float32) error {
 		return err
 	}
 
-	if err := r.recordAndSubmit(r.framebuffers[imgIndex], r.cmds[fi], angle, r.renderFinished[imgIndex], r.inFlight[fi]); err != nil {
+	if err := r.recordAndSubmit(r.framebuffers[imgIndex], r.cmds[fi], fi, angle, r.renderFinished[imgIndex], r.inFlight[fi]); err != nil {
 		return err
 	}
 	pres := r.queue.Present(r.swapchain, imgIndex, r.renderFinished[imgIndex])
@@ -537,11 +537,11 @@ func (r *renderer) draw(angle float32) error {
 }
 
 // recordAndSubmit records the current scene (character or cube) into cmd
-// targeting fb and submits it. signal/fence may be zero (offscreen path,
-// which waits idle afterwards).
-func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, angle float32, signal vk.Semaphore, fence vk.Fence) error {
-	fi := r.frame % framesInFlight
-
+// targeting fb and submits it. fi is the frame slot cmd belongs to: the
+// character's descriptor sets and UBOs are per-slot, so recording into cmd
+// while binding another slot's set would present an empty frame. signal/fence
+// may be zero (offscreen path, which waits idle afterwards).
+func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, fi int, angle float32, signal vk.Semaphore, fence vk.Fence) error {
 	if err := cmd.Reset(); err != nil {
 		return err
 	}

@@ -229,7 +229,7 @@ func TestLoadVRM0Extension(t *testing.T) {
         "_RimColor": [0.4, 0.5, 0.6, 1],
         "_OutlineColor": [0.7, 0.8, 0.9, 1]
       },
-      "textureProperties": {"_MainTex": 2}
+      "textureProperties": {"_MainTex": 2, "_ShadeTexture": 1}
     }]
   }}
 }`
@@ -270,6 +270,10 @@ func TestLoadVRM0Extension(t *testing.T) {
 	}
 	if mat.MToon.ShadeColorFactor != [3]float32{0.1, 0.2, 0.3} {
 		t.Errorf("shade color = %v", mat.MToon.ShadeColorFactor)
+	}
+	// VRM 0.x _ShadeTexture is a plain glTF texture index, like _MainTex.
+	if mat.MToon.ShadeMultiplyTexture != 1 {
+		t.Errorf("shade multiply texture = %d, want 1", mat.MToon.ShadeMultiplyTexture)
 	}
 	if mat.MToon.ShadingShift != 0.25 || mat.MToon.ShadingToony != 0.75 {
 		t.Errorf("shading shift/toony = %v/%v", mat.MToon.ShadingShift, mat.MToon.ShadingToony)
