@@ -15,22 +15,43 @@ var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	pRegisterClassExW = user32.NewProc("RegisterClassExW")
-	pCreateWindowExW  = user32.NewProc("CreateWindowExW")
-	pShowWindow       = user32.NewProc("ShowWindow")
-	pUpdateWindow     = user32.NewProc("UpdateWindow")
-	pPeekMessageW     = user32.NewProc("PeekMessageW")
-	pTranslateMessage = user32.NewProc("TranslateMessage")
-	pDispatchMessageW = user32.NewProc("DispatchMessageW")
-	pDefWindowProcW   = user32.NewProc("DefWindowProcW")
-	pDestroyWindow    = user32.NewProc("DestroyWindow")
-	pPostQuitMessage  = user32.NewProc("PostQuitMessage")
-	pGetClientRect    = user32.NewProc("GetClientRect")
-	pAdjustWindowRect = user32.NewProc("AdjustWindowRect")
-	pLoadCursorW      = user32.NewProc("LoadCursorW")
-	pBeginPaint       = user32.NewProc("BeginPaint")
-	pEndPaint         = user32.NewProc("EndPaint")
-	pGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
+	pRegisterClassExW  = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW   = user32.NewProc("CreateWindowExW")
+	pShowWindow        = user32.NewProc("ShowWindow")
+	pUpdateWindow      = user32.NewProc("UpdateWindow")
+	pPeekMessageW      = user32.NewProc("PeekMessageW")
+	pTranslateMessage  = user32.NewProc("TranslateMessage")
+	pDispatchMessageW  = user32.NewProc("DispatchMessageW")
+	pDefWindowProcW    = user32.NewProc("DefWindowProcW")
+	pDestroyWindow     = user32.NewProc("DestroyWindow")
+	pPostQuitMessage   = user32.NewProc("PostQuitMessage")
+	pGetClientRect     = user32.NewProc("GetClientRect")
+	pAdjustWindowRect  = user32.NewProc("AdjustWindowRect")
+	pLoadCursorW       = user32.NewProc("LoadCursorW")
+	pBeginPaint        = user32.NewProc("BeginPaint")
+	pEndPaint          = user32.NewProc("EndPaint")
+	pScreenToClient    = user32.NewProc("ScreenToClient")
+	pClientToScreen    = user32.NewProc("ClientToScreen")
+	pSendMessageW      = user32.NewProc("SendMessageW")
+	pSetCursorPos      = user32.NewProc("SetCursorPos")
+	pGetCursorPos      = user32.NewProc("GetCursorPos")
+	pGetWindowRect     = user32.NewProc("GetWindowRect")
+	pSetWindowPos      = user32.NewProc("SetWindowPos")
+	pSetCapture        = user32.NewProc("SetCapture")
+	pReleaseCapture    = user32.NewProc("ReleaseCapture")
+	pGetWindowLongPtrW = user32.NewProc("GetWindowLongPtrW")
+	pSetWindowLongPtrW = user32.NewProc("SetWindowLongPtrW")
+	pCreatePopupMenu   = user32.NewProc("CreatePopupMenu")
+	pAppendMenuW       = user32.NewProc("AppendMenuW")
+	pTrackPopupMenu    = user32.NewProc("TrackPopupMenu")
+	pDestroyMenu       = user32.NewProc("DestroyMenu")
+	pGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
+)
+
+// Menu commands returned by popupMenu.
+const (
+	menuQuit         = 1
+	menuClickThrough = 2
 )
 
 const (
@@ -39,24 +60,38 @@ const (
 	wsVisible          = 0x10000000
 	wsExTopmost        = 0x00000008
 	wsExToolWindow     = 0x00000080
+	wsExTransparent    = 0x00000020
 	wsExLayered        = 0x00080000
 	wsExNoActivate     = 0x08000000
 	swShow             = 5
 	swShowNoActivate   = 4
 	swHide             = 0
-	pmRemove           = 0x0001
-	cwUseDefault       = 0x80000000
 
-	wmDestroy    = 0x0002
-	wmSize       = 0x0005
-	wmPaint      = 0x000F
-	wmClose      = 0x0010
-	wmEraseBkgnd = 0x0014
-	wmMouseMove  = 0x0200
-	wmLButtonDn  = 0x0201
-	wmLButtonUp  = 0x0202
-	wmRButtonDn  = 0x0204
-	wmNcHitTest  = 0x0084
+	hwndTopmost     = ^uintptr(0) // HWND_TOPMOST (int -1)
+	swpNoSize       = 0x0001
+	swpNoMove       = 0x0002
+	swpNoActivate   = 0x0010
+	swpFrameChanged = 0x0020
+	gwlExStyle      = ^uintptr(19) // GWL_EXSTYLE (-20)
+	mfString        = 0x0000
+	tpmReturnCmd    = 0x0100
+	tpmNoNotify     = 0x0080
+	csDblClks       = 0x0008
+	pmRemove        = 0x0001
+	cwUseDefault    = 0x80000000
+
+	wmDestroy        = 0x0002
+	wmSize           = 0x0005
+	wmPaint          = 0x000F
+	wmClose          = 0x0010
+	wmEraseBkgnd     = 0x0014
+	wmCaptureChanged = 0x001F
+	wmMouseMove      = 0x0200
+	wmLButtonDn      = 0x0201
+	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
+	wmRButtonDn      = 0x0204
+	wmNcHitTest      = 0x0084
 )
 
 type point struct{ X, Y int32 }
@@ -108,6 +143,59 @@ type nativeWindow struct {
 	MouseY    int32
 	MouseDown bool
 	RightDown bool
+
+	// Edge-triggered input, cleared by takeInput.
+	PressX       int32
+	PressY       int32
+	MouseUp      bool
+	DoubleClick  bool
+	CaptureLost  bool
+	consumePress bool
+
+	// hitTest decides per screen position whether the window accepts the
+	// mouse event (WM_NCHITTEST).
+	hitTest      func(screenX, screenY int32) bool
+	clickThrough bool
+}
+
+// windowInput is one frame's worth of input edges.
+type windowInput struct {
+	pressed      bool
+	released     bool
+	doubleClick  bool
+	rightPressed bool
+	captureLost  bool
+	moves        bool
+	mouseX       int32
+	mouseY       int32
+	pressX       int32
+	pressY       int32
+}
+
+// takeInput snapshots the pending input and clears the edge flags.
+func (w *nativeWindow) takeInput() windowInput {
+	in := windowInput{
+		pressed:      w.MouseDown && !w.consumePress,
+		released:     w.MouseUp,
+		doubleClick:  w.DoubleClick,
+		rightPressed: w.RightDown,
+		captureLost:  w.CaptureLost,
+		moves:        w.MouseDown,
+		mouseX:       w.MouseX,
+		mouseY:       w.MouseY,
+		pressX:       w.PressX,
+		pressY:       w.PressY,
+	}
+	// A held button is only a "press" on the first frame; keep MouseDown for
+	// the drag but stop re-emitting the press edge.
+	if in.pressed {
+		w.consumePress = true
+	}
+	w.MouseUp = false
+	w.DoubleClick = false
+	w.RightDown = false
+	w.CaptureLost = false
+	return in
 }
 
 var (
@@ -131,7 +219,7 @@ func newWindow(cfg windowConfig) (*nativeWindow, error) {
 
 	class := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		Style:         0x0002 | 0x0001, // CS_HREDRAW | CS_VREDRAW
+		Style:         0x0002 | 0x0001 | csDblClks, // CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS
 		LpfnWndProc:   wndProcPtr,
 		HInstance:     hInstance,
 		HCursor:       cursor,
@@ -221,6 +309,102 @@ func (w *nativeWindow) destroy() {
 	}
 }
 
+// screenToClient converts screen coordinates to client coordinates.
+func (w *nativeWindow) screenToClient(sx, sy int32) (int32, int32, bool) {
+	pt := point{X: sx, Y: sy}
+	if r, _, _ := pScreenToClient.Call(w.HWnd, uintptr(unsafe.Pointer(&pt))); r == 0 {
+		return 0, 0, false
+	}
+	return pt.X, pt.Y, true
+}
+
+// cursorPos returns the current cursor position in screen coordinates.
+func cursorPos() (point, bool) {
+	var pt point
+	if r, _, _ := pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+		return point{}, false
+	}
+	return pt, true
+}
+
+// clientToScreen converts client coordinates to screen coordinates.
+func (w *nativeWindow) clientToScreen(cx, cy int32) (int32, int32) {
+	pt := point{X: cx, Y: cy}
+	pClientToScreen.Call(w.HWnd, uintptr(unsafe.Pointer(&pt)))
+	return pt.X, pt.Y
+}
+
+// sendMessage delivers a message to the window procedure synchronously.
+func (w *nativeWindow) sendMessage(msg uint32, wParam, lParam uintptr) uintptr {
+	r, _, _ := pSendMessageW.Call(w.HWnd, uintptr(msg), wParam, lParam)
+	return r
+}
+
+// makeLParam packs two 16-bit coordinates the way Win32 mouse messages do.
+func makeLParam(x, y int32) uintptr {
+	return uintptr(uint16(x)) | uintptr(uint16(y))<<16
+}
+
+func setCursorPos(x, y int32) {
+	pSetCursorPos.Call(uintptr(x), uintptr(y))
+}
+
+// windowRect returns the window's position and size.
+func (w *nativeWindow) windowRect() rect {
+	var r rect
+	pGetWindowRect.Call(w.HWnd, uintptr(unsafe.Pointer(&r)))
+	return r
+}
+
+// moveTo repositions the window without resizing or activating it.
+func (w *nativeWindow) moveTo(x, y int32) {
+	pSetWindowPos.Call(w.HWnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
+}
+
+// setCapture routes all mouse input to the window until released.
+func (w *nativeWindow) setCapture(on bool) {
+	if on {
+		pSetCapture.Call(w.HWnd)
+	} else {
+		pReleaseCapture.Call()
+	}
+}
+
+// setClickThrough toggles WS_EX_TRANSPARENT. It is only ever set as an
+// explicit user choice, never left on permanently.
+func (w *nativeWindow) setClickThrough(on bool) {
+	w.clickThrough = on
+	ex, _, _ := pGetWindowLongPtrW.Call(w.HWnd, gwlExStyle)
+	if on {
+		ex |= wsExTransparent
+	} else {
+		ex &^= wsExTransparent
+	}
+	pSetWindowLongPtrW.Call(w.HWnd, gwlExStyle, ex)
+	pSetWindowPos.Call(w.HWnd, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoActivate|swpFrameChanged)
+}
+
+// popupMenu shows the companion menu at the cursor and returns the chosen
+// command (0 when dismissed).
+func (w *nativeWindow) popupMenu() int {
+	menu, _, _ := pCreatePopupMenu.Call()
+	if menu == 0 {
+		return 0
+	}
+	defer pDestroyMenu.Call(menu)
+	pAppendMenuW.Call(menu, mfString, menuQuit, uintptr(unsafe.Pointer(utf16Ptr("Quit Mai"))))
+	label := "Enable click-through"
+	if w.clickThrough {
+		label = "Disable click-through"
+	}
+	pAppendMenuW.Call(menu, mfString, menuClickThrough, uintptr(unsafe.Pointer(utf16Ptr(label))))
+
+	pt, _ := cursorPos()
+	cmd, _, _ := pTrackPopupMenu.Call(menu, tpmReturnCmd|tpmNoNotify,
+		uintptr(pt.X), uintptr(pt.Y), 0, w.HWnd, 0)
+	return int(cmd)
+}
+
 func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	w := theWindow
 	switch message {
@@ -253,14 +437,21 @@ func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.MouseY = int32(int16((lParam >> 16) & 0xFFFF))
 		}
 		return 0
-	case wmLButtonDn:
+	case wmLButtonDn, wmLButtonDblClk:
 		if w != nil {
 			w.MouseDown = true
+			w.PressX = int32(int16(lParam & 0xFFFF))
+			w.PressY = int32(int16((lParam >> 16) & 0xFFFF))
+			if message == wmLButtonDblClk {
+				w.DoubleClick = true
+			}
 		}
 		return 0
 	case wmLButtonUp:
 		if w != nil {
 			w.MouseDown = false
+			w.MouseUp = true
+			w.consumePress = false
 		}
 		return 0
 	case wmRButtonDn:
@@ -268,10 +459,21 @@ func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.RightDown = true
 		}
 		return 0
+	case wmCaptureChanged:
+		if w != nil {
+			w.CaptureLost = true
+		}
+		return 0
 	case wmNcHitTest:
-		// The whole window is interactive for now. Selective per-pixel hit
-		// testing arrives with the transparent presentation phase.
-		return 1 // HTCLIENT
+		// Per-pixel: the character's hitboxes accept the event, everything
+		// else passes it to the window underneath. Layered windows already
+		// pass through alpha-0 pixels; this also covers the opaque window.
+		sx := int32(int16(lParam & 0xFFFF))
+		sy := int32(int16((lParam >> 16) & 0xFFFF))
+		if w != nil && w.hitTest != nil && w.hitTest(sx, sy) {
+			return 1 // HTCLIENT
+		}
+		return ^uintptr(0) // HTTRANSPARENT (-1)
 	}
 	r, _, _ := pDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
 	return r

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"time"
 	"unsafe"
 
 	vk "github.com/user/mai/native/third_party/vk"
@@ -96,6 +97,11 @@ type renderer struct {
 	charData *characterData
 	char     *characterRender
 	charPool vk.DescriptorPool
+
+	// Interaction state (Phase 4).
+	events    chan interactionEvent
+	interact  interactionState
+	lastFrame time.Time
 }
 
 // rendererOptions configures one renderer instance.
@@ -116,10 +122,14 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		offscreen: opts.offscreen, offscreenWidth: opts.width, offscreenHeight: opts.height,
 		presentFrame: opts.present, charData: opts.character,
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
+		events:     make(chan interactionEvent, 16),
 	}
 	if err := r.init(); err != nil {
 		r.destroy()
 		return nil, err
+	}
+	if r.window != nil {
+		r.window.hitTest = r.hitTestScreen
 	}
 	return r, nil
 }
@@ -373,6 +383,17 @@ func (r *renderer) createSwapchain() error {
 
 func (r *renderer) draw(angle float32) error {
 	fi := r.frame % framesInFlight
+	if r.window != nil {
+		dt := float32(1.0 / 60.0)
+		if !r.lastFrame.IsZero() {
+			dt = float32(time.Since(r.lastFrame).Seconds())
+			if dt > 0.25 {
+				dt = 0.25
+			}
+		}
+		r.lastFrame = time.Now()
+		r.handleInput(dt)
+	}
 	if r.offscreen {
 		// Offscreen targets are single-shot: submit, wait, read back.
 		if err := r.recordAndSubmit(r.framebuffers[0], r.cmds[0], angle, 0, 0); err != nil {

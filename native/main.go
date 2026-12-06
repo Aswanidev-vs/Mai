@@ -37,6 +37,7 @@ func main() {
 	overlay := flag.Bool("overlay", false, "transparent click-through layered overlay instead of an opaque window")
 	vrmPath := flag.String("vrm", "", "render this VRM model instead of the demo cube")
 	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
+	selftest := flag.Bool("selftest", false, "run the synthetic-input interaction self-test and exit")
 	flag.Parse()
 	debugPrimitive = *prim
 	debugCharacter = *verbose
@@ -123,6 +124,10 @@ func main() {
 	}
 	r.verbose = *verbose
 	defer r.destroy()
+
+	if *selftest {
+		os.Exit(runSelfTest(window, r))
+	}
 
 	fmt.Printf("GPU: %s (%dx%d)\n", r.gpuName, r.extent.Width, r.extent.Height)
 

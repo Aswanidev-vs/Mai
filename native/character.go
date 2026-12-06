@@ -63,6 +63,8 @@ type characterData struct {
 	JointMatrices []mat4
 	BoundsMin     [3]float32
 	BoundsMax     [3]float32
+	Hitboxes      []capsule
+	HeadJoint     int // palette index of the head joint, -1 if unknown
 }
 
 // materialPush matches the push constant block in shaders/vrm.frag.
@@ -248,9 +250,9 @@ func (r *renderer) initCharacter(data *characterData) error {
 	return nil
 }
 
-// characterViewProj frames the model: the camera sits on +Z looking down -Z,
+// characterCamera frames the model: the camera sits on +Z looking down -Z,
 // centered on the model's bounds and far enough back to fit its height.
-func (r *renderer) characterViewProj() mat4 {
+func (r *renderer) characterCamera() camera {
 	min, max := r.charData.BoundsMin, r.charData.BoundsMax
 	cx := (min[0] + max[0]) / 2
 	cy := (min[1] + max[1]) / 2
@@ -261,10 +263,19 @@ func (r *renderer) characterViewProj() mat4 {
 	}
 	fov := float32(math.Pi) / 3
 	dist := modelHeight*0.5/float32(math.Tan(float64(fov)/2))*1.15 + (max[2]-min[2])*0.5
-	aspect := float32(r.extent.Width) / float32(r.extent.Height)
-	proj := perspective4(fov, aspect, 0.01, 100)
-	view := translation4(-cx, -cy, -cz-dist)
-	return mul4(proj, view)
+	return camera{
+		Eye:    [3]float32{cx, cy, cz + dist},
+		Center: [3]float32{cx, cy, cz},
+		Up:     [3]float32{0, 1, 0},
+		FovY:   fov,
+		Aspect: float32(r.extent.Width) / float32(r.extent.Height),
+	}
+}
+
+// characterViewProj is the projection used to draw the model.
+func (r *renderer) characterViewProj() mat4 {
+	c := r.characterCamera()
+	return mul4(perspective4(c.FovY, c.Aspect, 0.01, 100), lookAt4(c.Eye, c.Center, c.Up))
 }
 
 // updateCharacter uploads the current camera and joint palette for frame fi.
@@ -281,6 +292,14 @@ func (r *renderer) updateCharacter(fi int, viewProj mat4) {
 	}
 	for i := 0; i < len(joints) && i < maxJoints; i++ {
 		bones[i] = joints[i]
+	}
+	// Head-pat reaction: a decaying nod applied in the head joint's local
+	// space (pivots at the head origin). Hair spring joints are not children of
+	// the head yet, so only the head and face move; Phase 5 adds spring bones.
+	if r.interact.headPatTimer > 0 && r.charData.HeadJoint >= 0 && r.charData.HeadJoint < maxJoints {
+		t := 1 - r.interact.headPatTimer/headPatDuration
+		angle := float32(math.Sin(float64(t*math.Pi*4))) * 0.10 * (1 - t)
+		bones[r.charData.HeadJoint] = mul4(bones[r.charData.HeadJoint], rotationX4(angle))
 	}
 }
 

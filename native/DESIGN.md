@@ -308,6 +308,28 @@ interactions (head vs. body), not for pass-through.
 The existing overlay already implements host-side dragging with capture
 (`transparent/main.go` `beginDrag`/`dragMove`/`endDrag`), which informs this.
 
+Phase 4 results (verified on this machine):
+
+- Capsule hitboxes are built from the humanoid skeleton (`buildHitboxes`):
+  head (shared by face/hair), torso chain, arms, hands, legs, feet, radii as
+  fractions of model height.
+- `WM_NCHITTEST` returns `HTCLIENT` on the character and `HTTRANSPARENT`
+  elsewhere; the layered window also passes alpha-0 pixels through natively.
+- Overlapping capsules at the neck resolve by part priority, so a click near
+  the head is a head pat rather than a chest click.
+- Press on the body starts a drag (`SetCapture`), cursor moves reposition the
+  window even outside its original bounds, release ends it, and
+  `WM_CAPTURECHANGED` ends a drag that lost capture.
+- Head clicks start a decaying nod applied to the head joint; double clicks
+  and right-click (companion menu) are classified.
+- Events (`head_patted`, `double_click`, `drag_started`, `drag_released`,
+  `menu`) are queued for the Go core on a bounded channel.
+- `go test` covers ray/capsule, end-sphere, misses, priority and the
+  project/ray round trip; `-selftest` drives synthetic Win32 messages and
+  asserts 11 state transitions in both the opaque and the layered window.
+- Not yet possible without a human: confirming the reactions look right on
+  screen; facial expressions and gaze are Phase 5.
+
 ---
 
 ## 8. Desktop physics
@@ -403,7 +425,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 1 | Native Vulkan prototype: Win32 window, swapchain, depth-tested 3D cube, offscreen PNG readback | **verified** |
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
-| 4 | Interaction: head hit testing, grab/drag, capture | planned |
+| 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
 | 5 | Animation: expressions, skeletal animation, VRMA | planned |
 | 6 | Desktop physics | planned |
 | 7 | Window awareness (sit on edges) | planned |

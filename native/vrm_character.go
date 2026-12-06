@@ -23,7 +23,7 @@ func loadCharacter(path string) (*characterData, error) {
 	if err != nil {
 		return nil, err
 	}
-	data := &characterData{}
+	data := &characterData{HeadJoint: -1}
 
 	// Textures: decode every embedded image once to RGBA8.
 	for i, img := range doc.Images {
@@ -147,6 +147,19 @@ func loadCharacter(path string) (*characterData, error) {
 	}
 
 	data.BoundsMin, data.BoundsMax = skinnedBounds(data)
+	height := data.BoundsMax[1] - data.BoundsMin[1]
+	if height <= 0 {
+		height = 1.5
+	}
+	data.Hitboxes = buildHitboxes(doc, globals, height)
+	if doc.VRM != nil {
+		if head, ok := doc.VRM.HumanoidBones["head"]; ok {
+			// Palette index of the head joint, for procedural head reactions.
+			if idx, ok := paletteIndex[head]; ok {
+				data.HeadJoint = idx
+			}
+		}
+	}
 	if debugCharacter {
 		totalVerts, totalIdx := 0, 0
 		for _, m := range data.Meshes {
@@ -219,6 +232,47 @@ func decodeTexture(raw []byte) (characterTexture, error) {
 	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
 	return characterTexture{Width: uint32(b.Dx()), Height: uint32(b.Dy()), RGBA: rgba.Pix}, nil
+}
+
+// buildHitboxes derives interaction capsules from the humanoid bones in their
+// rest pose. Radii are fractions of the model height so they scale with the
+// avatar. When animation lands (Phase 5) these must be recomputed from the
+// posed skeleton every frame to stay in sync with the visible geometry.
+func buildHitboxes(doc *vrm.Document, globals []mat4, height float32) []capsule {
+	if doc.VRM == nil || len(doc.VRM.HumanoidBones) == 0 {
+		return nil
+	}
+	bone := func(name string) ([3]float32, bool) {
+		idx, ok := doc.VRM.HumanoidBones[name]
+		if !ok || idx < 0 || idx >= len(globals) {
+			return [3]float32{}, false
+		}
+		m := globals[idx]
+		return [3]float32{m[12], m[13], m[14]}, true
+	}
+	var out []capsule
+	seg := func(a, b string, part bodyPart, radius float32) {
+		pa, oka := bone(a)
+		pb, okb := bone(b)
+		if !oka || !okb {
+			return
+		}
+		out = append(out, capsule{Part: part, A: pa, B: pb, Radius: radius * height})
+	}
+
+	// Head/face/hair intentionally share one capsule: a pat anywhere on the
+	// head is a head pat.
+	seg("neck", "head", partHead, 0.085)
+	seg("hips", "spine", partTorso, 0.095)
+	seg("spine", "chest", partTorso, 0.095)
+	seg("chest", "neck", partTorso, 0.09)
+	for _, side := range []string{"left", "right"} {
+		seg(side+"UpperArm", side+"LowerArm", partArm, 0.035)
+		seg(side+"LowerArm", side+"Hand", partHand, 0.03)
+		seg(side+"UpperLeg", side+"LowerLeg", partLeg, 0.05)
+		seg(side+"LowerLeg", side+"Foot", partFoot, 0.045)
+	}
+	return out
 }
 
 // globalTransforms walks the node forest and returns each node's world matrix.
