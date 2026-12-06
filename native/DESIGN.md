@@ -413,14 +413,21 @@ Go -> renderer (received and applied):
 - `companion.prosody` (pause ratio, pitch variance) is received; the current
   text scheduler ignores it because the PCM envelope already carries measured
   loudness, but it is kept for head-beat tuning.
-- `chat.response` marks the exact moment a sentence's audio starts, so it
-  binds that sentence's viseme schedule; text is mapped to VRM mouth shapes
-  with the browser's vowel/punctuation rules.
-- Binary TTS frames (tag `0x54`, same 14-byte header) are folded into a 40 ms
-  RMS envelope per sentence. Because synthesis is prefetched, the envelope is
-  cut when the accumulated sample count reaches `duration_seconds * sample
-  rate` and applied when playback starts, so audio level and mouth shape stay
-  on the playback timeline instead of the packet-arrival timeline.
+- `chat.response` with `done:false` marks the exact moment a sentence's audio
+  starts; text is mapped to VRM mouth shapes with the browser's vowel and
+  punctuation rules. The core also publishes the whole reply once with
+  `done:true` before streaming (the legacy transcript path); that is a
+  completion marker, not a sentence start, so the renderer ignores it for
+  lip-sync (an empty `done:true` closes the mouth).
+- Binary TTS frames (tag `0x54`, same 14-byte header) carry the PCM while the
+  sentence plays, so they usually arrive *after* its `chat.response`. The first
+  chunk corrects the text-estimated duration to the measured
+  `duration_seconds`, and each chunk's 40 ms RMS windows are appended to the
+  active sentence. Loudness is indexed by playback time (`elapsed / 40 ms`),
+  not by the number of windows received so far, so the mouth tracks the voice
+  as the buffer fills. PCM that arrives while no sentence is playing is still
+  collected into a pending envelope and bound to the next `chat.response`,
+  which keeps prefetch-style publishers and the synthetic hub tests working.
 - `companion.action` / `companion.dance`: expression + head beat reaction. The
   asset set has no action VRMA, so nothing pretends to be a full dance clip.
 - `companion.automation` is not consumed yet: desktop automation gestures are
@@ -471,8 +478,8 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction and audio-driven lip sync verified; gaze/look-at and MToon matcap/rim/outline remain |
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
-| 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`) and the thinking head pose observed; reconnect test; `companion.interaction` reaches the hub. See §10 |
-| 9 | Migration: remove WebView2 renderer after acceptance tests | partial: `make companion-native` builds `native.exe`, starts the hub and launches the native renderer against it, and `make stop-overlay` stops either host. The WebView2 overlay remains the default and is **not** removed until the live AI/ASR/TTS acceptance run passes; that run is currently blocked by a pre-existing sherpa/ONNX load failure in `mai.exe` on this machine (see §10) |
+| 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub and the live Go core**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`), the thinking head pose observed, reconnect test, and `companion.interaction` reaches the hub. In the live run the PCM streams *after* `chat.response`, so the first chunk corrects the text duration and its RMS windows feed the playing sentence; a legacy whole-reply `done:true` is ignored for lip-sync. See §10 |
+| 9 | Migration: remove WebView2 renderer after acceptance tests | **verified / done**: full live acceptance against `mai.exe --companion` (real LLM + streaming TTS): a 5.76 s measured envelope drove eight visemes with varying openness, head pats and torso drag reached the hub, no write/eviction errors, and the 16/16 synthetic-input selftest passed. `transparent/` (WebView2 host + page) was deleted, the `/virtual/` route and `go-webview2` dependency removed, and `make companion-native` is now the desktop path; `make stop` stops the renderer before the server. Known gap: `companion.automation` walk directives are not consumed by the native renderer (README) |
 
 ## 13. Prototype commands
 
@@ -491,8 +498,8 @@ go test .                      # physics, tracker, interaction, animation, bridg
 
 From the repository root, `make companion-native` builds this module, starts the
 companion server and launches the renderer against
-`ws://127.0.0.1:8080/ws`. `make companion-virtual` remains the WebView2 path
-until the migration acceptance run passes.
+`ws://127.0.0.1:8080/ws`. The WebView2 overlay was retired after the live
+acceptance run; `make companion` now serves only the browser UI.
 
 Shaders: `glslangValidator -V shaders/cube.vert -o shaders/cube_vs.spv` (and
 the fragment shader); the SPIR-V is committed and embedded, so no shader

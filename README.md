@@ -84,32 +84,33 @@ Voice Input (Mic)                   Streaming Audio Chunks
 
 ---
 
-## Desktop Overlay (Windows)
+## Desktop Companion (Windows)
 
-Mai can present the companion as a transparent, always-on-top desktop overlay instead of a browser tab. `transparent.exe` embeds the companion page at `http://localhost:8080/virtual/` in a borderless WebView2 window, so the VRM avatar floats over other applications. The overlay is Windows-only and requires the WebView2 runtime; the page is served by the companion server, so that server must be running.
+The desktop character is a native Go + Vulkan + Win32 renderer (`native/`, a
+separate Go module), not WebView2 or an embedded browser. It renders the VRM
+offscreen with Vulkan, premultiplies each frame into a DIB, and composites it
+with `UpdateLayeredWindow(ULW_ALPHA)`. The result is a real per-pixel
+transparent, always-on-top tool window: the head and body are clickable, empty
+pixels pass clicks through to the app underneath, and body grabs capture and
+release the cursor reliably. The renderer connects to the same companion
+WebSocket as the browser UI, so the Go AI/ASR/TTS core is unchanged.
 
-### Overlay Behavior
+### Behavior
 
-- **Transparent, always-on-top window** — a layered Win32 tool window with no border or taskbar button, 320×480 logical pixels by default near the bottom-right of the screen. The WebView2 background is made fully transparent with `ICoreWebView2Controller2::put_DefaultBackgroundColor`; the Three.js canvas renders with per-pixel alpha, giving smooth transparency against the desktop instead of a color key.
-- **Native host-side dragging** — pointer-down sends `beginDrag` to the Go host, which captures the cursor and moves the window directly from `WM_MOUSEMOVE`. Dragging does not round-trip every movement through the page, so the avatar tracks the pointer without a per-move round-trip.
-- **Click-through toggle** — `Ctrl+Alt+C` toggles `WS_EX_TRANSPARENT`, letting mouse clicks pass through the overlay to the application underneath.
-- **Perch and quit** — `Ctrl+Alt+P` (or double-clicking the avatar) places Mai on the bottom edge of the foreground window. `Ctrl+Alt+Q` quits the overlay; the companion server keeps running.
-
-> These shortcuts are page-level handlers in `transparent/web/js/virtual.js`. The native host does not register system-wide hotkeys, so they require the WebView2 to receive keyboard focus.
-
-### Directional Walking
-
-Walking is host-driven: `walkTo`, `walkToForeground`, and `walkToTaskbar` animate the overlay window and emit `walkStart` with the movement delta. The page selects one of five imported VRMA clips from that delta, loops it while the window moves, and returns to idle on `walkEnd`.
-
-| Movement on screen | Clip |
-|--------------------|------|
-| Mostly vertical, stationary, or away from the camera | `walk-front` |
-| Diagonal up/down-left | `walk-three-quarter-left` |
-| Mostly horizontal left | `walk-left-profile` |
-| Diagonal up/down-right | `walk-three-quarter-right` |
-| Mostly horizontal right | `walk-right-profile` |
-
-There is no back-facing clip. When Mai walks straight away from the camera (mostly upward on screen), the forward/front clip is used. The selector treats movement as a profile when the horizontal component is at least 1.5× the vertical, as front when the vertical is at least 1.5× the horizontal, and as three-quarter otherwise. If a walk clip fails to load, the overlay falls back to its procedural walk cycle.
+- **Transparent window** — `WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+  WS_EX_NOACTIVATE | WS_EX_TOPMOST`, 520×720 physical pixels by default and
+  per-monitor DPI-v2 aware. `WM_NCHITTEST` returns `HTCLIENT` only on the
+  character's capsules and `HTTRANSPARENT` elsewhere, so transparent regions
+  are genuinely click-through without a global `WS_EX_TRANSPARENT` toggle.
+- **Interaction** — head clicks pat (nod + happy expression), double clicks and
+  body drags are reported to the core as `companion.interaction`; physics keeps
+  the character grounded, walking (arrow keys), jumping (space), and perching
+  on tracked window edges, and moving windows carry her with them.
+- **Animation and speech** — VRM expressions and morphs, VRMA idle/walk clips,
+  spring bones, blink, and text-driven visemes whose openness follows the
+  measured RMS of the PCM the core streams during playback.
+- **GPU** — use `-gpu 0` on hybrid laptops whose discrete GPU cannot present to
+  the internal display.
 
 ### WhatsApp Message Workflow
 
@@ -118,9 +119,9 @@ WhatsApp automation is a prepare/confirm workflow. It starts only from an explic
 The deterministic action parser is the primary path. The LLM also has a `whatsapp_send` fallback tool for phrasings the parser does not recognize. That tool is callable only while `HandleInput` is processing an explicit ASR/chat turn; startup, timers, and proactive tasks cannot invoke it. It prepares a draft and still requires confirmation.
 
 1. If WhatsApp Desktop is not running, Mai opens it through the taskbar/search choreography (`Win+S`, type `WhatsApp`, Enter) and falls back to the Start Menu AppID. It does not use WhatsApp Web.
-2. Mai walks the overlay to the taskbar while launching, then to the WhatsApp window once it is in the foreground.
-3. Mai focuses WhatsApp, presses `Ctrl+F`, clears the previous search, types the contact name, and presses Enter.
-4. Mai verifies that a chat composer appeared. If WhatsApp cannot be opened, or the contact/chat cannot be found, the overlay plays the `not_found` (sad) expression and Mai does not send anything.
+2. Mai focuses WhatsApp only after it is in the foreground.
+3. Mai presses `Ctrl+F`, clears the previous search, types the contact name, and presses Enter.
+4. Mai verifies that a chat composer appeared. If WhatsApp cannot be opened, or the contact/chat cannot be found, Mai shows the `not_found` expression and does not send anything.
 5. Mai clicks the composer, clears any existing draft, and types the requested message.
 6. Mai waits for confirmation. **The draft is prepared, not sent, until the user confirms.**
 7. On confirmation, Mai re-checks that WhatsApp and the chat are still open, returns the caret to the composer, and only then presses Enter.
@@ -134,38 +135,15 @@ Other close variants such as `send`, `go ahead`, `nope`, and `never mind` are al
 
 ### Build, Run, and Stop
 
-`make companion-virtual` builds `mai.exe` and `transparent.exe`, starts the companion server on port 8080, waits for `/api/health`, and launches the overlay at `http://localhost:8080/virtual/`. `make companion` starts the companion server/web UI without the overlay (`make companion-open` also opens the browser). This assumes `agentic.enabled: true` in `config.yaml`, because the companion server is started from the agentic initialization path.
+`make companion-native` builds `mai.exe` and `native.exe`, starts the companion
+server on port 8080, waits for `/api/health`, then launches the native renderer
+against it. This is the desktop path; `make companion` starts only the server
+and browser UI (`make companion-open` also opens a browser). Companion mode
+assumes `agentic.enabled: true` in `config.yaml`, because the server is started
+from the agentic initialization path.
 
 ```bash
-# Build both binaries, start the server, and launch the overlay
-make companion-virtual
-
-# Stop only the overlay; the companion server keeps running
-make stop-overlay
-
-# Stop the overlay first, then the companion server
-make stop
-```
-
-`make stop` depends on `make stop-overlay` on purpose. Killing the server first would leave the overlay open on WebView2's connection-refused page; stopping the overlay first avoids that. `make stop-overlay` terminates the overlay host (`transparent.exe`) or the native renderer (`native.exe`), whichever is running.
-
-To run the pieces manually:
-
-```bash
-go build -o mai.exe ./cmd/mai
-go build -o transparent.exe ./transparent
-./mai.exe --companion
-./transparent.exe --url http://localhost:8080/virtual/
-```
-
-### Native Vulkan Companion (opt-in)
-
-A second presentation path replaces WebView2 and Three.js with a native Go + Vulkan renderer (`native/`, a separate module). It renders the VRM offscreen and composites it through `UpdateLayeredWindow`, so the character is a real per-pixel transparent Win32 window: the head and body are hittable, empty pixels are click-through, and dragging is handled in-process. It connects to the same companion WebSocket as the browser overlay, so the AI/ASR/TTS core is unchanged.
-
-`make companion-native` builds `native.exe`, starts the companion server, and launches the native renderer against it. The WebView2 overlay remains the default during migration; the native path becomes the default only after the full live acceptance run passes.
-
-```bash
-# Native renderer driven by the companion server
+# Server + native desktop companion
 make companion-native
 
 # Hybrid laptops where the discrete GPU cannot present to the panel
@@ -173,9 +151,26 @@ make companion-native NATIVE_GPU=0
 
 # Extra renderer flags, e.g. start at a different size
 make companion-native NATIVE_FLAGS="-w 400 -h 560"
+
+# Stop the renderer first, then the companion server
+make stop
 ```
 
-The renderer can also run offline without the server (`native.exe -overlay -physics -windows -vrm ... -vrma ...`); interactions still animate locally, they just are not reported to the core.
+`make stop` stops the native renderer before the server so no client is killed
+while attached. The renderer also runs offline with just the assets;
+interactions animate locally but are not reported to the core:
+
+```bash
+native.exe -overlay -physics -windows \
+  -vrm internal/server/static/assets/mai.vrm \
+  -vrma internal/server/static/assets/idle_loop.vrma \
+  -walk internal/server/static/assets/walk-front.vrma -gpu 0
+```
+
+Known limitation: `companion.automation` phases (the WhatsApp walk/typing
+choreography) are received but not yet consumed by the native renderer. The
+prepare/confirm workflow and its expressions still work, but the character does
+not walk herself to the app or taskbar.
 
 ---
 
@@ -861,9 +856,10 @@ cmd/mai/
 ├── tool_registry.go # LLM tool registration; WhatsApp guarded fallback
 └── vision.go        # Vision processing via Ollama
 
-transparent/
-├── main.go          # Windows overlay host (WebView2 transparency, dragging, walking)
-└── web/             # Overlay page, directional walk selection
+native/
+├── main.go, bridge.go, companion.go, lipsync.go, renderer.go, ...  # native Go module
+├── DESIGN.md        # design and phase acceptance table
+└── third_party/     # vendored pure-Go Vulkan binding with the Windows loader patch
 
 internal/
 ├── agent/           # Orchestrator, user model, proactive engine, interrupt manager
