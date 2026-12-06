@@ -111,6 +111,7 @@ type renderer struct {
 	// Desktop physics (Phase 6).
 	body      *Body
 	spaceHeld bool
+	tracker   *windowTracker
 	idleClip  *animationClip
 	walkClip  *animationClip
 	prevPose  []nodeTRS
@@ -420,15 +421,16 @@ func (r *renderer) draw(angle float32) error {
 		r.poseCharacter(dt)
 	}
 	if r.body != nil && r.window != nil {
-		// Physics runs on the window position; surfaces come from desktop
-		// windows in Phase 7, so only the screen floor exists for now.
-		r.body.Step(dt, nil, virtualScreenBounds())
+		// Physics runs on the window position; platforms come from tracked
+		// desktop windows when enabled, plus the screen floor.
+		surf := r.desktopSurfaces()
+		r.body.Step(dt, surf, desktopBounds())
 		tl := r.body.WindowTopLeft()
 		r.window.moveTo(int32(tl.X), int32(tl.Y))
 		if r.verbose && r.frame%30 == 0 {
-			fmt.Printf("[PHYS] feet=(%.0f,%.0f) vel=(%.0f,%.0f) state=%s grounded=%v\n",
+			fmt.Printf("[PHYS] feet=(%.0f,%.0f) vel=(%.0f,%.0f) state=%s grounded=%v surfaces=%d\n",
 				r.body.Feet.X, r.body.Feet.Y, r.body.Vel.X, r.body.Vel.Y,
-				r.body.AnimationState(), r.body.Grounded)
+				r.body.AnimationState(), r.body.Grounded, len(surf))
 		}
 	}
 	if r.offscreen {

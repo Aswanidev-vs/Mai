@@ -204,6 +204,14 @@ func (r *renderer) enablePhysics() {
 	}
 }
 
+// desktopSurfaces returns the platforms available this frame.
+func (r *renderer) desktopSurfaces() []Surface {
+	if r.tracker == nil {
+		return nil
+	}
+	return r.tracker.surfaces()
+}
+
 // describeEvent is the log line for one interaction event.
 func describeEvent(e interactionEvent) string {
 	return fmt.Sprintf("event %s part=%s", e.Kind, e.Part)

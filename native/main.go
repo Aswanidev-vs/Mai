@@ -24,6 +24,10 @@ import (
 
 func main() {
 	runtime.LockOSThread()
+	// Physical pixels everywhere: window coordinates, DWM bounds and physics
+	// surfaces must share one coordinate system (the old overlay does the
+	// same). DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is -4.
+	pSetProcessDpiAwarenessContext.Call(^uintptr(3))
 
 	width := flag.Int("w", 520, "window width")
 	height := flag.Int("h", 720, "window height")
@@ -44,6 +48,7 @@ func main() {
 	exprFlag := flag.String("expr", "", "set expressions for testing, e.g. aa=1,blink=0.5")
 	walkPath := flag.String("walk", "", "VRMA locomotion clip played while walking")
 	physics := flag.Bool("physics", false, "enable desktop physics (gravity, walking, jumping)")
+	windowSurfaces := flag.Bool("windows", false, "use desktop window top edges as platforms")
 	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
 	selftest := flag.Bool("selftest", false, "run the synthetic-input interaction self-test and exit")
 	flag.Parse()
@@ -184,6 +189,15 @@ func main() {
 	r.verbose = *verbose
 	if *physics {
 		r.enablePhysics()
+	}
+	if *windowSurfaces {
+		tracker, terr := newWindowTracker(window.HWnd)
+		if terr != nil {
+			fmt.Fprintln(os.Stderr, "native:", terr)
+			os.Exit(1)
+		}
+		r.tracker = tracker
+		defer tracker.close()
 	}
 	defer r.destroy()
 

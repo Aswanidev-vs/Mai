@@ -179,3 +179,29 @@ func TestWindowTopLeftAnchorsFeet(t *testing.T) {
 		t.Fatal("window bottom must equal feet Y")
 	}
 }
+
+func TestSittingOnAWindowEdge(t *testing.T) {
+	b := testBody(100)
+	surfaces := []Surface{{Left: 0, Right: 1000, Top: 500, Owner: 7}}
+	stepN(b, 60, surfaces) // fall and land
+	if !b.Grounded || b.Feet.Y != 500 {
+		t.Fatalf("expected to land on the window edge, feet=%f grounded=%v", b.Feet.Y, b.Grounded)
+	}
+	if s := b.AnimationState(); s != "land" && s != "idle" {
+		t.Fatalf("state %q right after landing", s)
+	}
+	stepN(b, 180, surfaces) // rest for 3 seconds
+	if !b.Sitting {
+		t.Fatal("expected to sit after resting on the edge")
+	}
+	if s := b.AnimationState(); s != "sit" {
+		t.Fatalf("sit expected, got %s", s)
+	}
+	b.Walk(1, false)
+	if b.Sitting {
+		t.Fatal("walking should stand her up")
+	}
+	if s := b.AnimationState(); s != "walk" {
+		t.Fatalf("walk expected, got %s", s)
+	}
+}

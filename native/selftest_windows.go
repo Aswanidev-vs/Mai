@@ -132,7 +132,7 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 	if r.body != nil {
 		stepFrame := func() {
 			r.handleInput(1.0 / 60.0)
-			r.body.Step(1.0/60.0, nil, virtualScreenBounds())
+			r.body.Step(1.0/60.0, nil, desktopBounds())
 			r.poseCharacter(1.0 / 60.0)
 		}
 		startX := r.body.Feet.X

@@ -240,6 +240,8 @@ func (b *Body) AnimationState() string {
 		return "jump"
 	case !b.Grounded:
 		return "fall"
+	case b.Sitting:
+		return "sit"
 	case b.Walking:
 		if b.Running {
 			return "run"

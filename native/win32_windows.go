@@ -15,38 +15,40 @@ var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	pRegisterClassExW  = user32.NewProc("RegisterClassExW")
-	pCreateWindowExW   = user32.NewProc("CreateWindowExW")
-	pShowWindow        = user32.NewProc("ShowWindow")
-	pUpdateWindow      = user32.NewProc("UpdateWindow")
-	pPeekMessageW      = user32.NewProc("PeekMessageW")
-	pTranslateMessage  = user32.NewProc("TranslateMessage")
-	pDispatchMessageW  = user32.NewProc("DispatchMessageW")
-	pDefWindowProcW    = user32.NewProc("DefWindowProcW")
-	pDestroyWindow     = user32.NewProc("DestroyWindow")
-	pPostQuitMessage   = user32.NewProc("PostQuitMessage")
-	pGetClientRect     = user32.NewProc("GetClientRect")
-	pAdjustWindowRect  = user32.NewProc("AdjustWindowRect")
-	pLoadCursorW       = user32.NewProc("LoadCursorW")
-	pBeginPaint        = user32.NewProc("BeginPaint")
-	pEndPaint          = user32.NewProc("EndPaint")
-	pScreenToClient    = user32.NewProc("ScreenToClient")
-	pClientToScreen    = user32.NewProc("ClientToScreen")
-	pSendMessageW      = user32.NewProc("SendMessageW")
-	pSetCursorPos      = user32.NewProc("SetCursorPos")
-	pGetSystemMetrics  = user32.NewProc("GetSystemMetrics")
-	pGetCursorPos      = user32.NewProc("GetCursorPos")
-	pGetWindowRect     = user32.NewProc("GetWindowRect")
-	pSetWindowPos      = user32.NewProc("SetWindowPos")
-	pSetCapture        = user32.NewProc("SetCapture")
-	pReleaseCapture    = user32.NewProc("ReleaseCapture")
-	pGetWindowLongPtrW = user32.NewProc("GetWindowLongPtrW")
-	pSetWindowLongPtrW = user32.NewProc("SetWindowLongPtrW")
-	pCreatePopupMenu   = user32.NewProc("CreatePopupMenu")
-	pAppendMenuW       = user32.NewProc("AppendMenuW")
-	pTrackPopupMenu    = user32.NewProc("TrackPopupMenu")
-	pDestroyMenu       = user32.NewProc("DestroyMenu")
-	pGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
+	pRegisterClassExW              = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW               = user32.NewProc("CreateWindowExW")
+	pShowWindow                    = user32.NewProc("ShowWindow")
+	pUpdateWindow                  = user32.NewProc("UpdateWindow")
+	pPeekMessageW                  = user32.NewProc("PeekMessageW")
+	pTranslateMessage              = user32.NewProc("TranslateMessage")
+	pDispatchMessageW              = user32.NewProc("DispatchMessageW")
+	pDefWindowProcW                = user32.NewProc("DefWindowProcW")
+	pDestroyWindow                 = user32.NewProc("DestroyWindow")
+	pPostQuitMessage               = user32.NewProc("PostQuitMessage")
+	pGetClientRect                 = user32.NewProc("GetClientRect")
+	pAdjustWindowRect              = user32.NewProc("AdjustWindowRect")
+	pLoadCursorW                   = user32.NewProc("LoadCursorW")
+	pBeginPaint                    = user32.NewProc("BeginPaint")
+	pEndPaint                      = user32.NewProc("EndPaint")
+	pScreenToClient                = user32.NewProc("ScreenToClient")
+	pClientToScreen                = user32.NewProc("ClientToScreen")
+	pSendMessageW                  = user32.NewProc("SendMessageW")
+	pSetCursorPos                  = user32.NewProc("SetCursorPos")
+	pGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
+	pSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	pSystemParametersInfoW         = user32.NewProc("SystemParametersInfoW")
+	pGetCursorPos                  = user32.NewProc("GetCursorPos")
+	pGetWindowRect                 = user32.NewProc("GetWindowRect")
+	pSetWindowPos                  = user32.NewProc("SetWindowPos")
+	pSetCapture                    = user32.NewProc("SetCapture")
+	pReleaseCapture                = user32.NewProc("ReleaseCapture")
+	pGetWindowLongPtrW             = user32.NewProc("GetWindowLongPtrW")
+	pSetWindowLongPtrW             = user32.NewProc("SetWindowLongPtrW")
+	pCreatePopupMenu               = user32.NewProc("CreatePopupMenu")
+	pAppendMenuW                   = user32.NewProc("AppendMenuW")
+	pTrackPopupMenu                = user32.NewProc("TrackPopupMenu")
+	pDestroyMenu                   = user32.NewProc("DestroyMenu")
+	pGetModuleHandleW              = kernel32.NewProc("GetModuleHandleW")
 )
 
 // Menu commands returned by popupMenu.
@@ -89,6 +91,8 @@ const (
 	smYVirtualScreen  = 77
 	smCxVirtualScreen = 78
 	smCyVirtualScreen = 79
+
+	spiGetWorkArea = 0x0030
 
 	wmDestroy        = 0x0002
 	wmSize           = 0x0005
@@ -379,6 +383,21 @@ func virtualScreenBounds() [4]float32 {
 	left := metric(smXVirtualScreen)
 	top := metric(smYVirtualScreen)
 	return [4]float32{left, top, left + metric(smCxVirtualScreen), top + metric(smCyVirtualScreen)}
+}
+
+// desktopBounds is the physics bounds: the virtual desktop rectangle with the
+// floor raised to the work area bottom (the taskbar top when it is docked at
+// the bottom of the screen), so she stands on the taskbar instead of sinking
+// behind it.
+func desktopBounds() [4]float32 {
+	b := virtualScreenBounds()
+	var wa rect
+	if ok, _, _ := pSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&wa)), 0); ok != 0 {
+		if float32(wa.Bottom) > b[1] && float32(wa.Bottom) <= b[3] {
+			b[3] = float32(wa.Bottom)
+		}
+	}
+	return b
 }
 
 // windowRect returns the window's position and size.

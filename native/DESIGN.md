@@ -340,12 +340,12 @@ A pure Go simulation independent of rendering, stepped at a fixed 60 Hz:
 - Forces: gravity (`980 px/s^2` scaled by DPI), walk impulse, jump impulse.
 - Surfaces: horizontal segments (window top edges, taskbar top) with owner
   window handles; the character lands when its feet cross a segment while
-  falling.
+  falling. The taskbar floor comes from `SPI_GETWORKAREA`.
 - Collision: AABB against surface segments and screen bounds; horizontal
   blocking against window sides.
 - States: idle, walk, run, jump, fall, land, sit, stand, grabbed (dragged by
   the mouse). Each state maps to an animation clip; transitions are
-  crossfaded.
+  crossfaded. `sit` currently shares the idle clip (no sit VRMA asset).
 - When a supporting window moves, the surface moves with it and the character
   follows (anchored to the owner window's handle, not the raw screen rect).
 - When a supporting window disappears/minimizes, the surface vanishes and the
@@ -359,24 +359,38 @@ state.
 
 ## 9. Application-window tracking
 
-Win32 APIs to use:
+Implemented in `windows_tracker.go` (Phase 7):
 
-- `EnumWindows` + `IsWindowVisible` + `GetWindowTextW` for the initial window
-  list.
-- `GetWindowRect` / `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` for
-  accurate bounds (DWM bounds exclude the invisible resize border).
-- `GetWindowPlacement` for minimized/maximized state.
-- `GetForegroundWindow` for the active window.
-- `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_DESTROY |
-  EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART/END, WINEVENT_OUTOFCONTEXT)`
-  to receive window moves/resizes/creation/destruction asynchronously.
-- `GetWindowLongPtr(GWL_EXSTYLE)` to skip tool windows, cloaked windows
-  (`DwmGetWindowAttribute DWMWA_CLOAKED`) and the character's own window.
+- `EnumWindows` + `GetWindowTextW` + `IsWindowVisible` enumerate the initial
+  window list; the companion's own HWND is excluded.
+- `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` gives the visible frame
+  (no invisible resize border), falling back to `GetWindowRect`.
+- `DwmGetWindowAttribute(DWMWA_CLOAKED)` skips windows on other virtual
+  desktops and suspended UWP apps; `GetWindowPlacement` skips minimized ones.
+- `SetWinEventHook(EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART/END |
+  EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/LOCATIONCHANGE, WINEVENT_OUTOFCONTEXT |
+  WINEVENT_SKIPOWNPROCESS)` marks the list dirty when windows appear, move,
+  minimize or vanish. The callback only sets a flag; it never calls back into
+  the renderer.
+- Because hook events can be dropped when the queue overflows, the list is
+  also re-enumerated at least once a second (`fallbackRefresh`), so a window
+  can never stay invisible to the physics for good.
+- `surfaces()` exposes every tracked window's top edge as a physics platform
+  `{Left, Right, Top, Owner=HWND}`; the physics matches surfaces by owner so
+  the character follows a window that moves (verified: see §12, Phase 7).
 
-The hook callback feeds the tracker goroutine, which maintains a map
-`HWND -> {rect, title, z-order, state}`; the physics controller consumes
-surface candidates (top edges of visible windows) from it. Hooks are
-out-of-context (posted to our message queue), so no DLL injection is needed.
+The hook is out-of-context, so no DLL injection is involved. The callback runs
+on the render thread while it dispatches messages, which keeps the window list
+single-threaded.
+
+The desktop floor is the primary monitor's work area bottom
+(`SystemParametersInfo(SPI_GETWORKAREA)`), so she stands on the taskbar rather
+than sinking behind it.
+
+Known limits: only top-level windows with a non-empty title and at least
+50x20 px are platforms; windows without a title (some games, custom chrome)
+are skipped. Multi-monitor work areas use the primary monitor's taskbar.
+The sit state uses the idle clip because the asset set has no sit VRMA.
 
 ---
 
@@ -428,7 +442,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
 | 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones and head-pat reaction verified; audio-driven lip sync pending |
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
-| 7 | Window awareness (sit on edges) | planned |
+| 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
 | 8 | Go integration (WS + Renderer interface) | planned |
 | 9 | Migration: remove WebView2 renderer after acceptance tests | planned |
 
@@ -439,10 +453,11 @@ cd native
 go run . -info                 # enumerate Vulkan devices
 go run .                       # window with the spinning cube
 go run . -overlay -w 320 -h 480 # transparent click-through layered overlay
+go run . -overlay -physics -windows -vrm ... -vrma ... # desktop pet on window edges
 go run . -offscreen 640x480 -out frame.png   # headless render + PNG readback
 go run . -validate -hidden -frames 3        # validation layer, no window
 go run . -gpu 0                # force the GPU that drives the display
-go test .                      # matrix math test
+go test .                      # physics, tracker, interaction, animation tests
 ```
 
 Shaders: `glslangValidator -V shaders/cube.vert -o shaders/cube_vs.spv` (and
