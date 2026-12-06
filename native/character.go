@@ -1,0 +1,373 @@
+//go:build windows
+
+// Character rendering: uploads a parsed VRM (see vrm_character.go for the
+// adapter) as skinned vertex/index buffers with per-material textures, and
+// draws it with the MToon-subset pipeline.
+package main
+
+import (
+	"math"
+	"unsafe"
+
+	vk "github.com/user/mai/native/third_party/vk"
+	vulkan "github.com/user/mai/native/third_party/vulkan"
+)
+
+// maxJoints caps the joint palette declared in the shader (mat4 joints[256]).
+const maxJoints = 256
+
+// debugCharacter prints the loaded model inventory and per-frame coverage;
+// enabled by -verbose.
+var debugCharacter = false
+
+// debugPrimitive, when >= 0, draws only that primitive (bisecting which
+// primitive rasterizes).
+var debugPrimitive = -1
+
+// characterVertex is the interleaved skinned vertex layout (56 bytes).
+type characterVertex struct {
+	Pos     [3]float32
+	Normal  [3]float32
+	UV      [2]float32
+	Joints  [4]uint16
+	Weights [4]float32
+}
+
+type characterTexture struct {
+	Width, Height uint32
+	RGBA          []byte // RGBA8, row-major, top-down
+}
+
+type characterMaterial struct {
+	BaseColor   [4]float32
+	Shade       [3]float32
+	Toony       float32
+	Shift       float32
+	AlphaCutoff float32
+	AlphaMode   int // 0 = OPAQUE, 1 = MASK, 2 = BLEND
+	Texture     int // index into characterData.Textures, -1 = none
+}
+
+type characterMesh struct {
+	Vertices []characterVertex
+	Indices  []uint32
+	Material int
+}
+
+// characterData is the renderer-ready form of one VRM model: geometry,
+// materials, decoded textures, the current joint palette and world bounds.
+type characterData struct {
+	Meshes        []characterMesh
+	Materials     []characterMaterial
+	Textures      []characterTexture
+	JointMatrices []mat4
+	BoundsMin     [3]float32
+	BoundsMax     [3]float32
+}
+
+// materialPush matches the push constant block in shaders/vrm.frag.
+type materialPush struct {
+	BaseColor [4]float32
+	Shade     [4]float32 // rgb, w = toony
+	Params    [4]float32 // x = shift, y = alphaCutoff, z = hasTexture
+}
+
+// charDraw is one indexed primitive with its material state.
+type charDraw struct {
+	vertexBuffer vk.AllocBuffer
+	indexBuffer  vk.AllocBuffer
+	indexCount   uint32
+	material     int
+	push         materialPush
+}
+
+// characterRender owns the GPU resources of the loaded model.
+type characterRender struct {
+	draws []charDraw
+
+	setLayout0     vk.DescriptorSetLayout // frame: scene + bones
+	setLayout1     vk.DescriptorSetLayout // material: base color sampler
+	pipelineLayout vk.PipelineLayout
+	pipelineOpaque vk.Pipeline
+	pipelineBlend  vk.Pipeline
+	vertModule     vk.ShaderModule
+	fragModule     vk.ShaderModule
+
+	sceneUBOs []vk.AllocBuffer // one per frame in flight
+	boneUBOs  []vk.AllocBuffer
+	sets0     []vk.DescriptorSet // one per frame in flight
+	sets1     []vk.DescriptorSet // one per material
+
+	sampler   vk.Sampler
+	whiteView vk.ImageView
+	white     vk.AllocImage
+	images    []vk.AllocImage
+	views     []vk.ImageView
+}
+
+var vrmVertexSize = uint32(unsafe.Sizeof(characterVertex{}))
+
+func (r *renderer) initCharacter(data *characterData) error {
+	c := &characterRender{}
+	r.char = c
+
+	// ── Pipelines ──
+	var err error
+	if c.setLayout0, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
+		{Binding: 0, Type: vk.DescriptorUniformBuffer, Count: 1, Stages: vk.ShaderStageVertex},
+		{Binding: 1, Type: vk.DescriptorUniformBuffer, Count: 1, Stages: vk.ShaderStageVertex},
+	}); err != nil {
+		return err
+	}
+	if c.setLayout1, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
+		{Binding: 0, Type: vk.DescriptorCombinedImageSampler, Count: 1, Stages: vk.ShaderStageFragment},
+	}); err != nil {
+		return err
+	}
+	if c.pipelineLayout, err = r.device.CreatePipelineLayout([]vk.DescriptorSetLayout{c.setLayout0, c.setLayout1},
+		vk.ShaderStageVertex|vk.ShaderStageFragment, uint32(unsafe.Sizeof(materialPush{}))); err != nil {
+		return err
+	}
+	if c.vertModule, err = r.device.CreateShaderModule(vrmVertSPV); err != nil {
+		return err
+	}
+	if c.fragModule, err = r.device.CreateShaderModule(vrmFragSPV); err != nil {
+		return err
+	}
+	cfg := vk.GraphicsPipelineConfig{
+		Layout: c.pipelineLayout, RenderPass: r.renderPass,
+		VertexShader: c.vertModule, FragShader: c.fragModule,
+		Bindings: []vk.VertexInputBinding{{Binding: 0, Stride: vrmVertexSize, InputRate: vk.VertexInputRateVertex}},
+		Attributes: []vk.VertexInputAttribute{
+			{Location: 0, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 0},
+			{Location: 1, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 12},
+			{Location: 2, Binding: 0, Format: vk.FormatR32G32Sfloat, Offset: 24},
+			{Location: 3, Binding: 0, Format: vk.Format(vulkan.VK_FORMAT_R16G16B16A16_UINT), Offset: 32},
+			{Location: 4, Binding: 0, Format: vk.FormatR32G32B32A32Sfloat, Offset: 40},
+		},
+		Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
+		FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
+	}
+	if c.pipelineOpaque, err = r.device.CreateGraphicsPipeline(cfg); err != nil {
+		return err
+	}
+	cfg.Blend = true
+	cfg.DepthWrite = false
+	if c.pipelineBlend, err = r.device.CreateGraphicsPipeline(cfg); err != nil {
+		return err
+	}
+
+	// ── Textures ──
+	if c.sampler, err = r.device.CreateSampler(vk.SamplerConfig{}); err != nil {
+		return err
+	}
+	white := []byte{255, 255, 255, 255}
+	if c.white, c.whiteView, err = r.device.CreateTexture2D(r.pd, r.queue, r.pool, 1, 1, white); err != nil {
+		return err
+	}
+	for _, tex := range data.Textures {
+		img, view, terr := r.device.CreateTexture2D(r.pd, r.queue, r.pool, tex.Width, tex.Height, tex.RGBA)
+		if terr != nil {
+			return terr
+		}
+		c.images = append(c.images, img)
+		c.views = append(c.views, view)
+	}
+
+	// ── Descriptor pool: frame sets + material sets ──
+	pool, err := r.device.CreateDescriptorPool(uint32(framesInFlight+len(data.Materials)), map[vk.DescriptorType]uint32{
+		vk.DescriptorUniformBuffer:        2 * framesInFlight,
+		vk.DescriptorCombinedImageSampler: uint32(len(data.Materials)),
+	})
+	if err != nil {
+		return err
+	}
+	r.charPool = pool
+
+	// ── Frame sets: scene UBO + bone palette ──
+	sceneSize := vk.DeviceSize(unsafe.Sizeof(mat4{}))
+	bonesSize := vk.DeviceSize(maxJoints * unsafe.Sizeof(mat4{}))
+	c.sceneUBOs = make([]vk.AllocBuffer, framesInFlight)
+	c.boneUBOs = make([]vk.AllocBuffer, framesInFlight)
+	c.sets0 = make([]vk.DescriptorSet, framesInFlight)
+	for i := 0; i < framesInFlight; i++ {
+		if c.sceneUBOs[i], err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+			Size: sceneSize, Usage: vk.BufferUsageUniformBuffer,
+			Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent, Map: true,
+		}); err != nil {
+			return err
+		}
+		if c.boneUBOs[i], err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+			Size: bonesSize, Usage: vk.BufferUsageUniformBuffer,
+			Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent, Map: true,
+		}); err != nil {
+			return err
+		}
+		if c.sets0[i], err = r.device.AllocateDescriptorSet(pool, c.setLayout0); err != nil {
+			return err
+		}
+		r.device.UpdateBufferDescriptor(c.sets0[i], 0, vk.DescriptorUniformBuffer, c.sceneUBOs[i].Buffer, 0, sceneSize)
+		r.device.UpdateBufferDescriptor(c.sets0[i], 1, vk.DescriptorUniformBuffer, c.boneUBOs[i].Buffer, 0, bonesSize)
+	}
+
+	// ── Material sets: base color texture ──
+	c.sets1 = make([]vk.DescriptorSet, len(data.Materials))
+	for i, m := range data.Materials {
+		if c.sets1[i], err = r.device.AllocateDescriptorSet(pool, c.setLayout1); err != nil {
+			return err
+		}
+		view := c.whiteView
+		if m.Texture >= 0 && m.Texture < len(c.views) {
+			view = c.views[m.Texture]
+		}
+		r.device.UpdateImageDescriptor(c.sets1[i], 0, view, c.sampler)
+	}
+
+	// ── Geometry ──
+	for _, mesh := range data.Meshes {
+		var vb, ib vk.AllocBuffer
+		if vb, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(mesh.Vertices), vk.BufferUsageVertexBuffer); err != nil {
+			return err
+		}
+		if ib, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(mesh.Indices), vk.BufferUsageIndexBuffer); err != nil {
+			return err
+		}
+		m := data.Materials[mesh.Material]
+		push := materialPush{BaseColor: m.BaseColor, Shade: [4]float32{m.Shade[0], m.Shade[1], m.Shade[2], m.Toony}}
+		push.Params[0] = m.Shift
+		push.Params[1] = m.AlphaCutoff
+		push.Params[3] = float32(m.AlphaMode)
+		if m.Texture >= 0 {
+			push.Params[2] = 1
+		}
+		c.draws = append(c.draws, charDraw{
+			vertexBuffer: vb, indexBuffer: ib, indexCount: uint32(len(mesh.Indices)),
+			material: mesh.Material, push: push,
+		})
+	}
+	return nil
+}
+
+// characterViewProj frames the model: the camera sits on +Z looking down -Z,
+// centered on the model's bounds and far enough back to fit its height.
+func (r *renderer) characterViewProj() mat4 {
+	min, max := r.charData.BoundsMin, r.charData.BoundsMax
+	cx := (min[0] + max[0]) / 2
+	cy := (min[1] + max[1]) / 2
+	cz := (min[2] + max[2]) / 2
+	modelHeight := max[1] - min[1]
+	if modelHeight <= 0 {
+		modelHeight = 1.5
+	}
+	fov := float32(math.Pi) / 3
+	dist := modelHeight*0.5/float32(math.Tan(float64(fov)/2))*1.15 + (max[2]-min[2])*0.5
+	aspect := float32(r.extent.Width) / float32(r.extent.Height)
+	proj := perspective4(fov, aspect, 0.01, 100)
+	view := translation4(-cx, -cy, -cz-dist)
+	return mul4(proj, view)
+}
+
+// updateCharacter uploads the current camera and joint palette for frame fi.
+func (r *renderer) updateCharacter(fi int, viewProj mat4) {
+	c := r.char
+	if c == nil || fi >= len(c.sets0) {
+		return
+	}
+	vk.CopyToMapped(c.sceneUBOs[fi].Mapped, asBytes(viewProj[:]))
+	joints := r.charData.JointMatrices
+	bones := unsafe.Slice((*mat4)(c.boneUBOs[fi].Mapped), maxJoints)
+	for i := range bones {
+		bones[i] = identity4()
+	}
+	for i := 0; i < len(joints) && i < maxJoints; i++ {
+		bones[i] = joints[i]
+	}
+}
+
+// recordCharacter records every primitive of the model. Blend materials are
+// drawn last so they composite over the opaque body.
+func (r *renderer) recordCharacter(fi int) {
+	c := r.char
+	cmd := r.cmds[fi]
+	cmd.BindDescriptorSet(c.pipelineLayout, 0, c.sets0[fi])
+	for _, blendPass := range []bool{false, true} {
+		if blendPass {
+			cmd.BindPipeline(c.pipelineBlend)
+		} else {
+			cmd.BindPipeline(c.pipelineOpaque)
+		}
+		for di, d := range c.draws {
+			if debugPrimitive >= 0 && di != debugPrimitive {
+				continue
+			}
+			// MASK materials belong to the opaque pass; they discard inside
+			// the shader. Only BLEND needs the blended pipeline.
+			if (r.charData.Materials[d.material].AlphaMode == 2) != blendPass {
+				continue
+			}
+			cmd.BindDescriptorSet(c.pipelineLayout, 1, c.sets1[d.material])
+			cmd.PushConstants(c.pipelineLayout, vk.ShaderStageVertex|vk.ShaderStageFragment, 0,
+				unsafe.Pointer(&d.push), uint32(unsafe.Sizeof(d.push)))
+			cmd.BindVertexBuffer(d.vertexBuffer.Buffer, 0)
+			cmd.BindIndexBuffer(d.indexBuffer.Buffer, 0, vk.IndexTypeUint32)
+			cmd.DrawIndexed(d.indexCount, 1, 0, 0, 0)
+		}
+	}
+}
+
+func (r *renderer) destroyCharacter() {
+	c := r.char
+	if c == nil {
+		return
+	}
+	for _, d := range c.draws {
+		r.device.DestroyBuffer(d.vertexBuffer)
+		r.device.DestroyBuffer(d.indexBuffer)
+	}
+	for _, u := range c.sceneUBOs {
+		r.device.DestroyBuffer(u)
+	}
+	for _, u := range c.boneUBOs {
+		r.device.DestroyBuffer(u)
+	}
+	for _, img := range c.images {
+		r.device.DestroyImage(img)
+	}
+	for _, v := range c.views {
+		r.device.DestroyImageView(v)
+	}
+	if c.white.Image != 0 {
+		r.device.DestroyImage(c.white)
+	}
+	if c.whiteView != 0 {
+		r.device.DestroyImageView(c.whiteView)
+	}
+	if c.sampler != 0 {
+		r.device.DestroySampler(c.sampler)
+	}
+	if c.pipelineBlend != 0 {
+		r.device.DestroyPipeline(c.pipelineBlend)
+	}
+	if c.pipelineOpaque != 0 {
+		r.device.DestroyPipeline(c.pipelineOpaque)
+	}
+	if c.vertModule != 0 {
+		r.device.DestroyShaderModule(c.vertModule)
+	}
+	if c.fragModule != 0 {
+		r.device.DestroyShaderModule(c.fragModule)
+	}
+	if r.charPool != 0 {
+		r.device.DestroyDescriptorPool(r.charPool)
+	}
+	if c.pipelineLayout != 0 {
+		r.device.DestroyPipelineLayout(c.pipelineLayout)
+	}
+	if c.setLayout0 != 0 {
+		r.device.DestroyDescriptorSetLayout(c.setLayout0)
+	}
+	if c.setLayout1 != 0 {
+		r.device.DestroyDescriptorSetLayout(c.setLayout1)
+	}
+	r.char = nil
+}

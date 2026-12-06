@@ -35,7 +35,20 @@ func main() {
 	offscreen := flag.String("offscreen", "", "render one frame offscreen at WxH, write a PNG to -out, and exit")
 	out := flag.String("out", "native_frame.png", "PNG path for -offscreen")
 	overlay := flag.Bool("overlay", false, "transparent click-through layered overlay instead of an opaque window")
+	vrmPath := flag.String("vrm", "", "render this VRM model instead of the demo cube")
+	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
 	flag.Parse()
+	debugPrimitive = *prim
+	debugCharacter = *verbose
+
+	var char *characterData
+	if *vrmPath != "" {
+		var err error
+		if char, err = loadCharacter(*vrmPath); err != nil {
+			fmt.Fprintln(os.Stderr, "native:", err)
+			os.Exit(1)
+		}
+	}
 
 	if *info {
 		if err := printVulkanInfo(); err != nil {
@@ -52,8 +65,11 @@ func main() {
 			os.Exit(1)
 		}
 		path := *out
-		r, err := newRenderer(nil, *validate, *gpuIndex, true, w, h,
-			func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) })
+		r, err := newRenderer(rendererOptions{
+			validate: *validate, gpuIndex: *gpuIndex, offscreen: true, width: w, height: h,
+			present:   func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) },
+			character: char,
+		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
 			os.Exit(1)
@@ -87,13 +103,19 @@ func main() {
 			fmt.Fprintln(os.Stderr, "native:", derr)
 			os.Exit(1)
 		}
-		r, err = newRenderer(window, *validate, *gpuIndex, true, uint32(*width), uint32(*height),
-			withFrameStats(dib.present(window.HWnd, int32(*x), int32(*y))))
+		r, err = newRenderer(rendererOptions{
+			window: window, validate: *validate, gpuIndex: *gpuIndex,
+			offscreen: true, width: uint32(*width), height: uint32(*height),
+			present:   withFrameStats(dib.present(window.HWnd, int32(*x), int32(*y))),
+			character: char,
+		})
 		if err == nil {
 			r.clearColor = [4]float32{0, 0, 0, 0}
 		}
 	} else {
-		r, err = newRenderer(window, *validate, *gpuIndex, false, 0, 0, nil)
+		r, err = newRenderer(rendererOptions{
+			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char,
+		})
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "native:", err)

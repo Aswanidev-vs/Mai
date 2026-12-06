@@ -22,6 +22,12 @@ var cubeVertSPV []byte
 //go:embed shaders/cube_fs.spv
 var cubeFragSPV []byte
 
+//go:embed shaders/vrm_vs.spv
+var vrmVertSPV []byte
+
+//go:embed shaders/vrm_fs.spv
+var vrmFragSPV []byte
+
 const framesInFlight = 2
 
 type vertex struct {
@@ -85,12 +91,30 @@ type renderer struct {
 	gpuIndex       int
 	messenger      vk.DebugMessenger
 	hasMessenger   bool
+
+	// Character model (nil = spinning cube demo).
+	charData *characterData
+	char     *characterRender
+	charPool vk.DescriptorPool
 }
 
-func newRenderer(w *nativeWindow, validate bool, gpuIndex int, offscreen bool, width, height uint32, present func(raw []byte, w, h uint32) error) (*renderer, error) {
+// rendererOptions configures one renderer instance.
+type rendererOptions struct {
+	window    *nativeWindow
+	validate  bool
+	gpuIndex  int
+	offscreen bool
+	width     uint32
+	height    uint32
+	present   func(raw []byte, w, h uint32) error
+	character *characterData
+}
+
+func newRenderer(opts rendererOptions) (*renderer, error) {
 	r := &renderer{
-		window: w, validate: validate, gpuIndex: gpuIndex,
-		offscreen: offscreen, offscreenWidth: width, offscreenHeight: height, presentFrame: present,
+		window: opts.window, validate: opts.validate, gpuIndex: opts.gpuIndex,
+		offscreen: opts.offscreen, offscreenWidth: opts.width, offscreenHeight: opts.height,
+		presentFrame: opts.present, charData: opts.character,
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 	}
 	if err := r.init(); err != nil {
@@ -204,66 +228,71 @@ func (r *renderer) init() error {
 		return err
 	}
 
-	verts, indices := cubeGeometry()
-	if r.vertexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(verts), vk.BufferUsageVertexBuffer); err != nil {
-		return err
-	}
-	if r.indexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(indices), vk.BufferUsageIndexBuffer); err != nil {
-		return err
-	}
-	r.indexCount = uint32(len(indices))
-
-	if r.setLayout, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
-		{Binding: 0, Type: vk.DescriptorUniformBuffer, Count: 1, Stages: vk.ShaderStageVertex},
-	}); err != nil {
-		return err
-	}
-	if r.pipelineLayout, err = r.device.CreatePipelineLayout([]vk.DescriptorSetLayout{r.setLayout}, 0, 0); err != nil {
-		return err
-	}
-	if r.descPool, err = r.device.CreateDescriptorPool(framesInFlight, map[vk.DescriptorType]uint32{
-		vk.DescriptorUniformBuffer: framesInFlight,
-	}); err != nil {
-		return err
-	}
-
-	uboSize := vk.DeviceSize(unsafe.Sizeof(mat4{}))
-	r.ubos = make([]vk.AllocBuffer, framesInFlight)
-	r.dsets = make([]vk.DescriptorSet, framesInFlight)
-	for i := 0; i < framesInFlight; i++ {
-		r.ubos[i], err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
-			Size: uboSize, Usage: vk.BufferUsageUniformBuffer,
-			Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent, Map: true,
-		})
-		if err != nil {
+	if r.charData != nil {
+		if err := r.initCharacter(r.charData); err != nil {
 			return err
 		}
-		if r.dsets[i], err = r.device.AllocateDescriptorSet(r.descPool, r.setLayout); err != nil {
+	} else {
+		verts, indices := cubeGeometry()
+		if r.vertexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(verts), vk.BufferUsageVertexBuffer); err != nil {
 			return err
 		}
-		r.device.UpdateBufferDescriptor(r.dsets[i], 0, vk.DescriptorUniformBuffer, r.ubos[i].Buffer, 0, uboSize)
-	}
+		if r.indexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(indices), vk.BufferUsageIndexBuffer); err != nil {
+			return err
+		}
+		r.indexCount = uint32(len(indices))
 
-	if r.vertModule, err = r.device.CreateShaderModule(cubeVertSPV); err != nil {
-		return err
-	}
-	if r.fragModule, err = r.device.CreateShaderModule(cubeFragSPV); err != nil {
-		return err
-	}
-	pipelineCfg := vk.GraphicsPipelineConfig{
-		Layout: r.pipelineLayout, RenderPass: r.renderPass,
-		VertexShader: r.vertModule, FragShader: r.fragModule,
-		Bindings: []vk.VertexInputBinding{{Binding: 0, Stride: uint32(unsafe.Sizeof(vertex{})), InputRate: vk.VertexInputRateVertex}},
-		Attributes: []vk.VertexInputAttribute{
-			{Location: 0, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 0},
-			{Location: 1, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 12},
-		},
-		Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
-		FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
-	}
-	pipelineCfg.VertexShader, pipelineCfg.FragShader = r.vertModule, r.fragModule
-	if r.pipeline, err = r.device.CreateGraphicsPipeline(pipelineCfg); err != nil {
-		return err
+		if r.setLayout, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
+			{Binding: 0, Type: vk.DescriptorUniformBuffer, Count: 1, Stages: vk.ShaderStageVertex},
+		}); err != nil {
+			return err
+		}
+		if r.pipelineLayout, err = r.device.CreatePipelineLayout([]vk.DescriptorSetLayout{r.setLayout}, 0, 0); err != nil {
+			return err
+		}
+		if r.descPool, err = r.device.CreateDescriptorPool(framesInFlight, map[vk.DescriptorType]uint32{
+			vk.DescriptorUniformBuffer: framesInFlight,
+		}); err != nil {
+			return err
+		}
+
+		uboSize := vk.DeviceSize(unsafe.Sizeof(mat4{}))
+		r.ubos = make([]vk.AllocBuffer, framesInFlight)
+		r.dsets = make([]vk.DescriptorSet, framesInFlight)
+		for i := 0; i < framesInFlight; i++ {
+			r.ubos[i], err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+				Size: uboSize, Usage: vk.BufferUsageUniformBuffer,
+				Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent, Map: true,
+			})
+			if err != nil {
+				return err
+			}
+			if r.dsets[i], err = r.device.AllocateDescriptorSet(r.descPool, r.setLayout); err != nil {
+				return err
+			}
+			r.device.UpdateBufferDescriptor(r.dsets[i], 0, vk.DescriptorUniformBuffer, r.ubos[i].Buffer, 0, uboSize)
+		}
+
+		if r.vertModule, err = r.device.CreateShaderModule(cubeVertSPV); err != nil {
+			return err
+		}
+		if r.fragModule, err = r.device.CreateShaderModule(cubeFragSPV); err != nil {
+			return err
+		}
+		pipelineCfg := vk.GraphicsPipelineConfig{
+			Layout: r.pipelineLayout, RenderPass: r.renderPass,
+			VertexShader: r.vertModule, FragShader: r.fragModule,
+			Bindings: []vk.VertexInputBinding{{Binding: 0, Stride: uint32(unsafe.Sizeof(vertex{})), InputRate: vk.VertexInputRateVertex}},
+			Attributes: []vk.VertexInputAttribute{
+				{Location: 0, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 0},
+				{Location: 1, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 12},
+			},
+			Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
+			FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
+		}
+		if r.pipeline, err = r.device.CreateGraphicsPipeline(pipelineCfg); err != nil {
+			return err
+		}
 	}
 
 	if r.offscreen {
@@ -385,15 +414,11 @@ func (r *renderer) draw(angle float32) error {
 	return nil
 }
 
-// recordAndSubmit records the cube draw into cmd targeting fb and submits it.
-// signal/fence may be zero (offscreen path, which waits idle afterwards).
+// recordAndSubmit records the current scene (character or cube) into cmd
+// targeting fb and submits it. signal/fence may be zero (offscreen path,
+// which waits idle afterwards).
 func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, angle float32, signal vk.Semaphore, fence vk.Fence) error {
 	fi := r.frame % framesInFlight
-	proj := perspective4(float32(math.Pi)/3, float32(r.extent.Width)/float32(r.extent.Height), 0.1, 100)
-	view := translation4(0, 0, -4)
-	model := mul4(rotationY4(angle), rotationX4(angle*0.5))
-	mvp := mul4(proj, mul4(view, model))
-	vk.CopyToMapped(r.ubos[fi].Mapped, asBytes(mvp[:]))
 
 	if err := cmd.Reset(); err != nil {
 		return err
@@ -407,11 +432,22 @@ func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, angl
 	})
 	cmd.SetViewport(vk.Viewport{Width: float32(r.extent.Width), Height: float32(r.extent.Height), MaxDepth: 1})
 	cmd.SetScissor(area)
-	cmd.BindPipeline(r.pipeline)
-	cmd.BindDescriptorSet(r.pipelineLayout, 0, r.dsets[fi])
-	cmd.BindVertexBuffer(r.vertexBuffer.Buffer, 0)
-	cmd.BindIndexBuffer(r.indexBuffer.Buffer, 0, vk.IndexTypeUint16)
-	cmd.DrawIndexed(r.indexCount, 1, 0, 0, 0)
+
+	if r.char != nil {
+		r.updateCharacter(fi, r.characterViewProj())
+		r.recordCharacter(fi)
+	} else {
+		proj := perspective4(float32(math.Pi)/3, float32(r.extent.Width)/float32(r.extent.Height), 0.1, 100)
+		view := translation4(0, 0, -4)
+		model := mul4(rotationY4(angle), rotationX4(angle*0.5))
+		mvp := mul4(proj, mul4(view, model))
+		vk.CopyToMapped(r.ubos[fi].Mapped, asBytes(mvp[:]))
+		cmd.BindPipeline(r.pipeline)
+		cmd.BindDescriptorSet(r.pipelineLayout, 0, r.dsets[fi])
+		cmd.BindVertexBuffer(r.vertexBuffer.Buffer, 0)
+		cmd.BindIndexBuffer(r.indexBuffer.Buffer, 0, vk.IndexTypeUint16)
+		cmd.DrawIndexed(r.indexCount, 1, 0, 0, 0)
+	}
 	cmd.EndRenderPass()
 	if err := cmd.End(); err != nil {
 		return err
@@ -449,6 +485,7 @@ func (r *renderer) destroy() {
 	if r.device != 0 {
 		_ = r.device.WaitIdle()
 	}
+	r.destroyCharacter()
 	for i := range r.inFlight {
 		if r.inFlight[i] != 0 {
 			r.device.DestroyFence(r.inFlight[i])

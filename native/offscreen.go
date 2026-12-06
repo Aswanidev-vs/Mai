@@ -158,6 +158,38 @@ func (r *renderer) readbackPixels() error {
 	}
 
 	raw := unsafe.Slice((*byte)(r.readback.Mapped), int(r.extent.Width)*int(r.extent.Height)*4)
+	if debugCharacter {
+		// Exact coverage of the rendered model against the clear color, read
+		// straight from the GPU copy (no external image tooling involved).
+		c := r.clearColor
+		cb := [3]int{int(c[2]*255 + 0.5), int(c[1]*255 + 0.5), int(c[0]*255 + 0.5)}
+		near := func(v int, ref int) bool { d := v - ref; return d >= -2 && d <= 2 }
+		var nonClear int
+		minX, minY, maxX, maxY := int(r.extent.Width), int(r.extent.Height), -1, -1
+		for y := 0; y < int(r.extent.Height); y++ {
+			for x := 0; x < int(r.extent.Width); x++ {
+				p := raw[(y*int(r.extent.Width)+x)*4:]
+				if near(int(p[0]), cb[0]) && near(int(p[1]), cb[1]) && near(int(p[2]), cb[2]) {
+					continue
+				}
+				nonClear++
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+		fmt.Printf("[VRM] rendered coverage: %d of %d pixels, bbox (%d,%d)-(%d,%d)\n",
+			nonClear, int(r.extent.Width)*int(r.extent.Height), minX, minY, maxX, maxY)
+	}
 	return r.presentFrame(raw, r.extent.Width, r.extent.Height)
 }
 

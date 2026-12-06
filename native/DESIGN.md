@@ -402,7 +402,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 0 | Audit + this design document | done |
 | 1 | Native Vulkan prototype: Win32 window, swapchain, depth-tested 3D cube, offscreen PNG readback | **verified** |
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
-| 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | planned |
+| 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | planned |
 | 5 | Animation: expressions, skeletal animation, VRMA | planned |
 | 6 | Desktop physics | planned |
