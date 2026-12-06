@@ -42,6 +42,7 @@ func main() {
 	offscreen := flag.String("offscreen", "", "render one frame offscreen at WxH, write a PNG to -out, and exit")
 	out := flag.String("out", "native_frame.png", "PNG path for -offscreen")
 	overlay := flag.Bool("overlay", false, "transparent click-through layered overlay instead of an opaque window")
+	msaa := flag.Uint("msaa", 4, "MSAA sample count for the render pass (1 disables, clamped to device support)")
 	vrmPath := flag.String("vrm", "", "render this VRM model instead of the demo cube")
 	vrmaPath := flag.String("vrma", "", "play this VRMA animation as the looping idle motion")
 	seek := flag.Float64("seek", 0, "start the idle animation at this time (seconds)")
@@ -135,7 +136,7 @@ func main() {
 		r, err := newRenderer(rendererOptions{
 			validate: *validate, gpuIndex: *gpuIndex, offscreen: true, width: w, height: h,
 			present:   func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) },
-			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek),
+			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
@@ -174,14 +175,14 @@ func main() {
 			window: window, validate: *validate, gpuIndex: *gpuIndex,
 			offscreen: true, width: uint32(*width), height: uint32(*height),
 			present:   withFrameStats(dib.present(window)),
-			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek),
+			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err == nil {
 			r.clearColor = [4]float32{0, 0, 0, 0}
 		}
 	} else {
 		r, err = newRenderer(rendererOptions{
-			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, seek: float32(*seek),
+			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 	}
 	if err != nil {

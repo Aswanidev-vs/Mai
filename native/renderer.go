@@ -56,6 +56,7 @@ type renderer struct {
 
 	format     vk.Format
 	colorSpace uint32
+	samples    uint32 // MSAA sample count for the character/cube render pass
 	present    vk.PresentMode
 	renderPass vk.RenderPass
 
@@ -82,6 +83,8 @@ type renderer struct {
 	presentFrame    func(raw []byte, w, h uint32) error
 	color           vk.AllocImage
 	colorView       vk.ImageView
+	msaaColor       vk.AllocImage
+	msaaColorView   vk.ImageView
 	readback        vk.AllocBuffer
 
 	pool           vk.CommandPool
@@ -140,6 +143,7 @@ type rendererOptions struct {
 	idle      *animationClip
 	walk      *animationClip
 	seek      float32
+	samples   uint32
 }
 
 func newRenderer(opts rendererOptions) (*renderer, error) {
@@ -147,6 +151,7 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		window: opts.window, validate: opts.validate, gpuIndex: opts.gpuIndex,
 		offscreen: opts.offscreen, offscreenWidth: opts.width, offscreenHeight: opts.height,
 		presentFrame: opts.present, charData: opts.character,
+		samples:    opts.samples,
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 		events:     make(chan interactionEvent, 16),
 	}
@@ -235,6 +240,13 @@ func (r *renderer) init() error {
 	if r.pd == 0 {
 		return fmt.Errorf("no Vulkan device with graphics + presentation support")
 	}
+	// MSAA is optional: clamp the requested count to what this device supports
+	// for both color and depth attachments.
+	if info := r.pd.Info(); r.samples > 1 {
+		r.samples = pickSamples(r.samples, info.ColorSampleCounts, info.DepthSampleCounts)
+	} else {
+		r.samples = 1
+	}
 
 	deviceExts := []string{}
 	if !r.offscreen {
@@ -254,7 +266,7 @@ func (r *renderer) init() error {
 		finalLayout = vk.LayoutPresentSrcKHR
 	}
 
-	rp, err := r.createRenderPass(r.format, vk.FormatD32Sfloat, finalLayout)
+	rp, err := r.createRenderPass(r.format, vk.FormatD32Sfloat, finalLayout, r.samples)
 	if err != nil {
 		return err
 	}
@@ -330,6 +342,7 @@ func (r *renderer) init() error {
 			},
 			Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
 			FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
+			Samples: r.samples,
 		}
 		if r.pipeline, err = r.device.CreateGraphicsPipeline(pipelineCfg); err != nil {
 			return err
@@ -404,14 +417,27 @@ func (r *renderer) createSwapchain() error {
 		}
 		r.views = append(r.views, view)
 	}
-	if r.depth, err = r.device.CreateImage2D(r.pd, vk.FormatD32Sfloat, extent, vk.ImageUsageDepthStencilAttachment); err != nil {
+	if r.depth, err = r.device.CreateImage2DMipsSamples(r.pd, vk.FormatD32Sfloat, extent, vk.ImageUsageDepthStencilAttachment, 1, r.samples); err != nil {
 		return err
 	}
 	if r.depthView, err = r.device.CreateImageView(r.depth.Image, vk.FormatD32Sfloat, vk.AspectDepth); err != nil {
 		return err
 	}
+	if r.samples > 1 {
+		if r.msaaColor, err = r.device.CreateImage2DMipsSamples(r.pd, r.format, extent, vk.ImageUsageColorAttachment, 1, r.samples); err != nil {
+			return err
+		}
+		if r.msaaColorView, err = r.device.CreateImageView(r.msaaColor.Image, r.format, vk.AspectColor); err != nil {
+			return err
+		}
+	}
 	for _, view := range r.views {
-		fb, ferr := r.device.CreateFramebuffer(r.renderPass, []vk.ImageView{view, r.depthView}, extent)
+		attachments := []vk.ImageView{view, r.depthView}
+		if r.samples > 1 {
+			// Render into the MSAA image, resolve into the swapchain image.
+			attachments = []vk.ImageView{r.msaaColorView, r.depthView, view}
+		}
+		fb, ferr := r.device.CreateFramebuffer(r.renderPass, attachments, extent)
 		if ferr != nil {
 			return ferr
 		}
@@ -607,6 +633,14 @@ func (r *renderer) recreateSwapchain() error {
 	r.swapchain = 0
 	r.depthView = 0
 	r.depth = vk.AllocImage{}
+	if r.msaaColorView != 0 {
+		r.device.DestroyImageView(r.msaaColorView)
+	}
+	if r.msaaColor.Image != 0 {
+		r.device.DestroyImage(r.msaaColor)
+	}
+	r.msaaColorView = 0
+	r.msaaColor = vk.AllocImage{}
 	return r.createSwapchain()
 }
 
@@ -634,6 +668,12 @@ func (r *renderer) destroy() {
 	}
 	if r.depth.Image != 0 {
 		r.device.DestroyImage(r.depth)
+	}
+	if r.msaaColorView != 0 {
+		r.device.DestroyImageView(r.msaaColorView)
+	}
+	if r.msaaColor.Image != 0 {
+		r.device.DestroyImage(r.msaaColor)
 	}
 	for _, v := range r.views {
 		r.device.DestroyImageView(v)
@@ -699,8 +739,21 @@ func (r *renderer) destroy() {
 	}
 }
 
-func chooseFormat(pd vk.PhysicalDevice, surf vk.SurfaceKHR) (vk.Format, uint32) {
-	formats, _ := pd.SurfaceFormats(surf)
+// pickSamples returns the largest power-of-two sample count up to want that
+// every mask supports (VkSampleCountFlags uses one bit per count).
+func pickSamples(want uint32, masks ...uint32) uint32 {
+	mask := ^uint32(0)
+	for _, m := range masks {
+		mask &= m
+	}
+	s := uint32(1)
+	for s*2 <= want && mask&(s*2) != 0 {
+		s *= 2
+	}
+	return s
+}
+
+func chooseFormat(pd vk.PhysicalDevice, surf vk.SurfaceKHR) (vk.Format, uint32) {	formats, _ := pd.SurfaceFormats(surf)
 	for _, f := range formats {
 		if f.Format == vk.FormatB8G8R8A8Unorm && f.ColorSpace == vk.ColorSpaceSRGBNonlinear {
 			return f.Format, f.ColorSpace

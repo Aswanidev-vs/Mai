@@ -367,6 +367,7 @@ func (r *renderer) initCharacter(data *characterData) error {
 		},
 		Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
 		FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
+		Samples: r.samples,
 	}
 	if c.pipelineOpaque, err = r.device.CreateGraphicsPipeline(cfg); err != nil {
 		return err
@@ -376,7 +377,6 @@ func (r *renderer) initCharacter(data *characterData) error {
 	if c.pipelineBlend, err = r.device.CreateGraphicsPipeline(cfg); err != nil {
 		return err
 	}
-
 	// ── Textures ──
 	if c.sampler, err = r.device.CreateSampler(vk.SamplerConfig{}); err != nil {
 		return err

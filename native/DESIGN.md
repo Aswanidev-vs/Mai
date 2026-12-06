@@ -104,7 +104,10 @@ Vulkan SDK), generated from the Vulkan 1.4 XML registry, and its only Windows
 gap is the loader open call. The binding is vendored into
 `native/third_party/` (Apache-2.0, license kept) and exactly one function,
 `Load()`, is patched to use `syscall.LoadLibrary("vulkan-1.dll")` +
-`GetProcAddress`. Everything else is untouched generated code.
+`GetProcAddress`. Later phases added three small additive patches for
+multisampling: `DeviceInfo.ColorSampleCounts`/`DepthSampleCounts`,
+`CreateImage2DMipsSamples`, and `GraphicsPipelineConfig.Samples`. Everything
+else is untouched generated code.
 
 Verified: `go run . -info` enumerates both GPUs on this machine
 (AMD Radeon iGPU, NVIDIA GTX 1650) through the patched binding.
@@ -465,6 +468,15 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 - Spring bones and skinning only run when the character is visible.
 - Measure with the prototype's frame timing before claiming any win.
 
+Current state: the per-frame present copy avoids per-pixel multiplies for the
+two dominant cases (alpha 0 and 255) and handles a whole pixel per iteration;
+on a synthetic 520x720 frame (15% character coverage, 2k edge pixels) it runs
+in 0.56 ms instead of 2.51 ms (-77%). MSAA is enabled by default (`-msaa 4`,
+clamped to the device's color/depth sample limits): the render pass resolves
+in-subpass into the readback/swapchain image, so there is still exactly one
+readback and no `vkCmdResolveImage`. At 4x a presented overlay frame gains
+1763 partial-alpha edge pixels (0 at 1x), which is the anti-aliased outline.
+
 ---
 
 ## 12. Implementation order and current status
@@ -494,6 +506,7 @@ go run . -overlay -physics -windows -vrm ... -vrma ... -ws ws://127.0.0.1:8080/w
 go run . -offscreen 640x480 -out frame.png   # headless render + PNG readback
 go run . -validate -hidden -frames 3        # validation layer, no window
 go run . -gpu 0                # force the GPU that drives the display
+go run . -msaa 8               # raise the MSAA sample count (1 disables)
 go test .                      # physics, tracker, interaction, animation, bridge, lip-sync tests
 ```
 

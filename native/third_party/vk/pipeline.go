@@ -225,6 +225,9 @@ type GraphicsPipelineConfig struct {
 	// attachment (src=SRC_ALPHA, dst=ONE_MINUS_SRC_ALPHA, op=ADD; alpha
 	// src=ONE, dst=ONE_MINUS_SRC_ALPHA). Default false keeps opaque output.
 	Blend bool
+	// Samples is the rasterization sample count; it must match the render
+	// pass. 0 means 1 sample.
+	Samples uint32
 }
 
 // CreateGraphicsPipeline builds a graphics pipeline with dynamic viewport and
@@ -267,7 +270,11 @@ func (d Device) CreateGraphicsPipeline(cfg GraphicsPipelineConfig) (Pipeline, er
 		FrontFace:   vulkan.VkFrontFace(cfg.FrontFace),
 		LineWidth:   1.0,
 	}
-	ms := vulkan.VkPipelineMultisampleStateCreateInfo{SType: vulkan.VkStructureType(stPipelineMultisampleStateCreateInfo), RasterizationSamples: SampleCount1}
+	samples := cfg.Samples
+	if samples == 0 {
+		samples = SampleCount1
+	}
+	ms := vulkan.VkPipelineMultisampleStateCreateInfo{SType: vulkan.VkStructureType(stPipelineMultisampleStateCreateInfo), RasterizationSamples: vulkan.VkSampleCountFlagBits(samples)}
 	ds := vulkan.VkPipelineDepthStencilStateCreateInfo{
 		SType:          vulkan.VkStructureType(stPipelineDepthStencilStateCreateInfo),
 		DepthCompareOp: vulkan.VkCompareOp(CompareLess),

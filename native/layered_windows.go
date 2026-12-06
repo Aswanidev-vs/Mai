@@ -97,13 +97,25 @@ func (d *dibSurface) present(window *nativeWindow) func(raw []byte, w, h uint32)
 		if int(w) != d.width || int(h) != d.height {
 			return fmt.Errorf("present size %dx%d does not match DIB %dx%d", w, h, d.width, d.height)
 		}
-		dst := unsafe.Slice((*byte)(d.bits), len(raw))
-		for i := 0; i+3 < len(raw); i += 4 {
-			a := uint32(raw[i+3])
-			dst[i+0] = uint8(uint32(raw[i+0]) * a / 255)
-			dst[i+1] = uint8(uint32(raw[i+1]) * a / 255)
-			dst[i+2] = uint8(uint32(raw[i+2]) * a / 255)
-			dst[i+3] = raw[i+3]
+		// Work a whole pixel at a time: the overlay is mostly fully
+		// transparent, so the alpha==0 and alpha==255 fast paths cover nearly
+		// every pixel and only silhouette edges pay for the multiply.
+		src := unsafe.Slice((*uint32)(unsafe.Pointer(&raw[0])), len(raw)/4)
+		dst := unsafe.Slice((*uint32)(d.bits), len(raw)/4)
+		for i, p := range src {
+			a := p >> 24
+			switch a {
+			case 0:
+				dst[i] = 0
+			case 255:
+				dst[i] = p
+			default:
+				// Little-endian 0xAARRGGBB: byte 0 is B, 1 is G, 2 is R.
+				dst[i] = a<<24 |
+					premul8((p>>16)&0xFF, a)<<16 |
+					premul8((p>>8)&0xFF, a)<<8 |
+					premul8(p&0xFF, a)
+			}
 		}
 		wr := window.windowRect()
 		ptDst := point{X: wr.Left, Y: wr.Top}
@@ -121,4 +133,10 @@ func (d *dibSurface) present(window *nativeWindow) func(raw []byte, w, h uint32)
 		}
 		return nil
 	}
+}
+
+// premul8 returns round(c*a/255) exactly, without a division.
+func premul8(c, a uint32) uint32 {
+	t := c*a + 128
+	return (t + (t >> 8)) >> 8
 }

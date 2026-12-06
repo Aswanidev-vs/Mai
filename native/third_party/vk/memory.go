@@ -154,8 +154,17 @@ func (d Device) CreateImage2D(pd PhysicalDevice, format Format, extent Extent2D,
 // device-local memory. mipLevels must be >= 1; CreateImage2D is the mipLevels==1
 // case.
 func (d Device) CreateImage2DMips(pd PhysicalDevice, format Format, extent Extent2D, usage uint32, mipLevels uint32) (AllocImage, error) {
+	return d.CreateImage2DMipsSamples(pd, format, extent, usage, mipLevels, SampleCount1)
+}
+
+// CreateImage2DMipsSamples is CreateImage2DMips with an explicit sample count
+// for multisampled render targets.
+func (d Device) CreateImage2DMipsSamples(pd PhysicalDevice, format Format, extent Extent2D, usage uint32, mipLevels, samples uint32) (AllocImage, error) {
 	if mipLevels < 1 {
 		mipLevels = 1
+	}
+	if samples < 1 {
+		samples = SampleCount1
 	}
 	ci := vulkan.VkImageCreateInfo{
 		SType:         vulkan.VkStructureType(stImageCreateInfo),
@@ -164,7 +173,7 @@ func (d Device) CreateImage2DMips(pd PhysicalDevice, format Format, extent Exten
 		Extent:        vulkan.VkExtent3D{Width: extent.Width, Height: extent.Height, Depth: 1},
 		MipLevels:     mipLevels,
 		ArrayLayers:   1,
-		Samples:       SampleCount1,
+		Samples:       vulkan.VkSampleCountFlagBits(samples),
 		Tiling:        vulkan.VkImageTiling(ImageTilingOptimal),
 		Usage:         usage,
 		SharingMode:   vulkan.VkSharingMode(SharingModeExclusive),

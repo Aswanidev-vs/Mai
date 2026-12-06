@@ -22,22 +22,30 @@ import (
 
 // createRenderPass builds a single-subpass color+depth render pass. finalLayout
 // is PRESENT_SRC_KHR for a swapchain target and TRANSFER_SRC_OPTIMAL for an
-// offscreen image that will be read back.
-func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLayout vk.ImageLayout) (vk.RenderPass, error) {
+// offscreen image that will be read back. With samples > 1 the color and depth
+// attachments are multisampled and resolved into a single-sample attachment:
+// attachment 0 is MSAA color, 1 is MSAA depth, 2 is the resolve target (which
+// receives finalLayout). The swapchain image or readback image is always the
+// resolve target.
+func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLayout vk.ImageLayout, samples uint32) (vk.RenderPass, error) {
+	if samples < 1 {
+		samples = 1
+	}
+	color := vulkan.VkAttachmentDescription{
+		Format:         vulkan.VkFormat(colorFormat),
+		Samples:        vulkan.VkSampleCountFlagBits(samples),
+		LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpClear),
+		StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpStore),
+		StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
+		StencilStoreOp: vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
+		InitialLayout:  vulkan.VkImageLayout(vk.LayoutUndefined),
+		FinalLayout:    vulkan.VkImageLayout(finalLayout),
+	}
 	attachments := []vulkan.VkAttachmentDescription{
-		{
-			Format:         vulkan.VkFormat(colorFormat),
-			Samples:        vulkan.VkSampleCountFlagBits(vk.SampleCount1),
-			LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpClear),
-			StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpStore),
-			StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
-			StencilStoreOp: vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
-			InitialLayout:  vulkan.VkImageLayout(vk.LayoutUndefined),
-			FinalLayout:    vulkan.VkImageLayout(finalLayout),
-		},
+		color,
 		{
 			Format:         vulkan.VkFormat(depthFormat),
-			Samples:        vulkan.VkSampleCountFlagBits(vk.SampleCount1),
+			Samples:        vulkan.VkSampleCountFlagBits(samples),
 			LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpClear),
 			StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
 			StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
@@ -46,6 +54,25 @@ func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLay
 			FinalLayout:    vulkan.VkImageLayout(vk.LayoutDepthStencilAttachmentOptimal),
 		},
 	}
+	var resolveRef vulkan.VkAttachmentReference
+	if samples > 1 {
+		// The multisampled attachment is only ever read by the resolve, so
+		// its contents can be discarded after the subpass (Vulkan guide:
+		// MSAA storeOp DONT_CARE + in-subpass resolve).
+		attachments[0].StoreOp = vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare)
+		attachments[0].FinalLayout = vulkan.VkImageLayout(vk.LayoutColorAttachmentOptimal)
+		attachments = append(attachments, vulkan.VkAttachmentDescription{
+			Format:         vulkan.VkFormat(colorFormat),
+			Samples:        vulkan.VkSampleCountFlagBits(vk.SampleCount1),
+			LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
+			StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpStore),
+			StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
+			StencilStoreOp: vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
+			InitialLayout:  vulkan.VkImageLayout(vk.LayoutUndefined),
+			FinalLayout:    vulkan.VkImageLayout(finalLayout),
+		})
+		resolveRef = vulkan.VkAttachmentReference{Attachment: 2, Layout: vulkan.VkImageLayout(vk.LayoutColorAttachmentOptimal)}
+	}
 	colorRef := vulkan.VkAttachmentReference{Attachment: 0, Layout: vulkan.VkImageLayout(vk.LayoutColorAttachmentOptimal)}
 	depthRef := vulkan.VkAttachmentReference{Attachment: 1, Layout: vulkan.VkImageLayout(vk.LayoutDepthStencilAttachmentOptimal)}
 	subpass := vulkan.VkSubpassDescription{
@@ -53,6 +80,9 @@ func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLay
 		ColorAttachmentCount:    1,
 		PColorAttachments:       unsafe.Pointer(&colorRef),
 		PDepthStencilAttachment: unsafe.Pointer(&depthRef),
+	}
+	if samples > 1 {
+		subpass.PResolveAttachments = unsafe.Pointer(&resolveRef)
 	}
 	dependency := vulkan.VkSubpassDependency{
 		SrcSubpass:    vk.SubpassExternal,
@@ -75,6 +105,7 @@ func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLay
 	runtime.KeepAlive(attachments)
 	runtime.KeepAlive(&colorRef)
 	runtime.KeepAlive(&depthRef)
+	runtime.KeepAlive(&resolveRef)
 	runtime.KeepAlive(&subpass)
 	runtime.KeepAlive(&dependency)
 	runtime.KeepAlive(&ci)
@@ -85,7 +116,9 @@ func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLay
 }
 
 // initOffscreen creates the color/depth attachments and the host-visible
-// readback buffer for -offscreen mode.
+// readback buffer for -offscreen mode. With MSAA the color image is the
+// single-sample resolve target that gets read back, and a multisampled image
+// is the actual render attachment.
 func (r *renderer) initOffscreen(width, height uint32) error {
 	r.extent = vk.Extent2D{Width: width, Height: height}
 	r.offscreen = true
@@ -98,13 +131,25 @@ func (r *renderer) initOffscreen(width, height uint32) error {
 	if r.colorView, err = r.device.CreateImageView(r.color.Image, r.format, vk.AspectColor); err != nil {
 		return err
 	}
-	if r.depth, err = r.device.CreateImage2D(r.pd, vk.FormatD32Sfloat, r.extent, vk.ImageUsageDepthStencilAttachment); err != nil {
+	if r.samples > 1 {
+		if r.msaaColor, err = r.device.CreateImage2DMipsSamples(r.pd, r.format, r.extent, vk.ImageUsageColorAttachment, 1, r.samples); err != nil {
+			return err
+		}
+		if r.msaaColorView, err = r.device.CreateImageView(r.msaaColor.Image, r.format, vk.AspectColor); err != nil {
+			return err
+		}
+	}
+	if r.depth, err = r.device.CreateImage2DMipsSamples(r.pd, vk.FormatD32Sfloat, r.extent, vk.ImageUsageDepthStencilAttachment, 1, r.samples); err != nil {
 		return err
 	}
 	if r.depthView, err = r.device.CreateImageView(r.depth.Image, vk.FormatD32Sfloat, vk.AspectDepth); err != nil {
 		return err
 	}
-	fb, err := r.device.CreateFramebuffer(r.renderPass, []vk.ImageView{r.colorView, r.depthView}, r.extent)
+	views := []vk.ImageView{r.colorView, r.depthView}
+	if r.samples > 1 {
+		views = []vk.ImageView{r.msaaColorView, r.depthView, r.colorView}
+	}
+	fb, err := r.device.CreateFramebuffer(r.renderPass, views, r.extent)
 	if err != nil {
 		return err
 	}

@@ -112,6 +112,10 @@ type DeviceInfo struct {
 	DriverVersion uint32
 	VendorID      uint32
 	DeviceID      uint32
+	// SampleCounts are the supported sample counts for framebuffer color
+	// and depth attachments (VkSampleCountFlags bitmasks).
+	ColorSampleCounts uint32
+	DepthSampleCounts uint32
 }
 
 // EnumeratePhysicalDevices returns the physical devices on the instance.
@@ -135,11 +139,13 @@ func (pd PhysicalDevice) Info() DeviceInfo {
 	var props vulkan.VkPhysicalDeviceProperties
 	vulkan.VkGetPhysicalDeviceProperties(vulkan.VkPhysicalDevice(pd), unsafe.Pointer(&props))
 	return DeviceInfo{
-		Name:          goStr(props.DeviceName[:]),
-		Type:          PhysicalDeviceType(props.DeviceType),
-		APIVersion:    props.ApiVersion,
-		DriverVersion: props.DriverVersion,
-		VendorID:      props.VendorID,
-		DeviceID:      props.DeviceID,
+		Name:              goStr(props.DeviceName[:]),
+		Type:              PhysicalDeviceType(props.DeviceType),
+		APIVersion:        props.ApiVersion,
+		DriverVersion:     props.DriverVersion,
+		VendorID:          props.VendorID,
+		DeviceID:          props.DeviceID,
+		ColorSampleCounts: uint32(props.Limits.FramebufferColorSampleCounts),
+		DepthSampleCounts: uint32(props.Limits.FramebufferDepthSampleCounts),
 	}
 }
