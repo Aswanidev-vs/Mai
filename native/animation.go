@@ -117,6 +117,16 @@ func (c *animationClip) applyOver(t float32, d *characterData, reset bool) {
 // palette rebuild.
 func (r *renderer) poseCharacter(dt float32) {
 	d := r.charData
+	// Locomotion: the physics state selects the clip, crossfaded so a walk
+	// does not pop into idle.
+	if r.body != nil && r.charData != nil {
+		state := r.body.AnimationState()
+		want := r.idleClip
+		if (state == "walk" || state == "run") && r.walkClip != nil {
+			want = r.walkClip
+		}
+		r.setLocomotion(want)
+	}
 	posed := false
 	if r.idle.clip != nil {
 		r.idle.advance(dt)
@@ -137,6 +147,11 @@ func (r *renderer) poseCharacter(dt float32) {
 		for i := range d.Local {
 			d.Local[i] = d.Nodes[i].Rest
 		}
+	}
+	if r.fadeLeft > 0 && len(r.prevPose) == len(d.Local) {
+		t := 1 - r.fadeLeft/0.25
+		blendPoses(r.prevPose, d.Local, clamp01(t))
+		r.fadeLeft -= dt
 	}
 	d.updateJointMatrices()
 	if len(d.SpringChains) > 0 {

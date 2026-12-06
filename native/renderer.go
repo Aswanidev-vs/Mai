@@ -107,6 +107,14 @@ type renderer struct {
 	idle     playbackState
 	actions  []playbackState
 	animTime float32
+
+	// Desktop physics (Phase 6).
+	body      *Body
+	spaceHeld bool
+	idleClip  *animationClip
+	walkClip  *animationClip
+	prevPose  []nodeTRS
+	fadeLeft  float32
 }
 
 // rendererOptions configures one renderer instance.
@@ -120,6 +128,7 @@ type rendererOptions struct {
 	present   func(raw []byte, w, h uint32) error
 	character *characterData
 	idle      *animationClip
+	walk      *animationClip
 	seek      float32
 }
 
@@ -133,7 +142,9 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 	}
 	if opts.idle != nil {
 		r.idle = playbackState{clip: opts.idle, loop: true, time: opts.seek}
+		r.idleClip = opts.idle
 	}
+	r.walkClip = opts.walk
 	if err := r.init(); err != nil {
 		r.destroy()
 		return nil, err
@@ -407,6 +418,18 @@ func (r *renderer) draw(angle float32) error {
 	}
 	if r.charData != nil {
 		r.poseCharacter(dt)
+	}
+	if r.body != nil && r.window != nil {
+		// Physics runs on the window position; surfaces come from desktop
+		// windows in Phase 7, so only the screen floor exists for now.
+		r.body.Step(dt, nil, virtualScreenBounds())
+		tl := r.body.WindowTopLeft()
+		r.window.moveTo(int32(tl.X), int32(tl.Y))
+		if r.verbose && r.frame%30 == 0 {
+			fmt.Printf("[PHYS] feet=(%.0f,%.0f) vel=(%.0f,%.0f) state=%s grounded=%v\n",
+				r.body.Feet.X, r.body.Feet.Y, r.body.Vel.X, r.body.Vel.Y,
+				r.body.AnimationState(), r.body.Grounded)
+		}
 	}
 	if r.offscreen {
 		// Offscreen targets are single-shot: submit, wait, read back.

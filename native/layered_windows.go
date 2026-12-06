@@ -90,8 +90,9 @@ func newDIBSurface(width, height int) (*dibSurface, error) {
 }
 
 // present converts BGRA (straight alpha, top-down) into the premultiplied
-// alpha the layered window expects and pushes it to hwnd at (x, y).
-func (d *dibSurface) present(hwnd uintptr, x, y int32) func(raw []byte, w, h uint32) error {
+// alpha the layered window expects and pushes it to the window, keeping the
+// window's current position (physics and dragging may move it).
+func (d *dibSurface) present(window *nativeWindow) func(raw []byte, w, h uint32) error {
 	return func(raw []byte, w, h uint32) error {
 		if int(w) != d.width || int(h) != d.height {
 			return fmt.Errorf("present size %dx%d does not match DIB %dx%d", w, h, d.width, d.height)
@@ -104,12 +105,13 @@ func (d *dibSurface) present(hwnd uintptr, x, y int32) func(raw []byte, w, h uin
 			dst[i+2] = uint8(uint32(raw[i+2]) * a / 255)
 			dst[i+3] = raw[i+3]
 		}
-		ptDst := point{X: x, Y: y}
+		wr := window.windowRect()
+		ptDst := point{X: wr.Left, Y: wr.Top}
 		size := sizeStruct{Cx: int32(w), Cy: int32(h)}
 		ptSrc := point{}
 		blend := blendFunction{BlendOp: acSrcOver, SourceConstantAlpha: 255, AlphaFormat: acSrcAlpha}
 		r, _, err := pUpdateLayeredWindow.Call(
-			hwnd, 0,
+			window.HWnd, 0,
 			uintptr(unsafe.Pointer(&ptDst)), uintptr(unsafe.Pointer(&size)),
 			d.hdc, uintptr(unsafe.Pointer(&ptSrc)),
 			0, uintptr(unsafe.Pointer(&blend)), ulwAlpha,

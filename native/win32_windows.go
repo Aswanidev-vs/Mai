@@ -34,6 +34,7 @@ var (
 	pClientToScreen    = user32.NewProc("ClientToScreen")
 	pSendMessageW      = user32.NewProc("SendMessageW")
 	pSetCursorPos      = user32.NewProc("SetCursorPos")
+	pGetSystemMetrics  = user32.NewProc("GetSystemMetrics")
 	pGetCursorPos      = user32.NewProc("GetCursorPos")
 	pGetWindowRect     = user32.NewProc("GetWindowRect")
 	pSetWindowPos      = user32.NewProc("SetWindowPos")
@@ -80,12 +81,23 @@ const (
 	pmRemove        = 0x0001
 	cwUseDefault    = 0x80000000
 
+	vkLeft  = 0x25
+	vkRight = 0x27
+	vkSpace = 0x20
+
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCxVirtualScreen = 78
+	smCyVirtualScreen = 79
+
 	wmDestroy        = 0x0002
 	wmSize           = 0x0005
 	wmPaint          = 0x000F
 	wmClose          = 0x0010
 	wmEraseBkgnd     = 0x0014
 	wmCaptureChanged = 0x001F
+	wmKeyDown        = 0x0100
+	wmKeyUp          = 0x0101
 	wmMouseMove      = 0x0200
 	wmLButtonDn      = 0x0201
 	wmLButtonUp      = 0x0202
@@ -156,6 +168,9 @@ type nativeWindow struct {
 	// mouse event (WM_NCHITTEST).
 	hitTest      func(screenX, screenY int32) bool
 	clickThrough bool
+
+	// Held keys (arrow keys walk, space jumps).
+	KeyLeft, KeyRight, KeySpace bool
 }
 
 // windowInput is one frame's worth of input edges.
@@ -170,6 +185,8 @@ type windowInput struct {
 	mouseY       int32
 	pressX       int32
 	pressY       int32
+	left, right  bool // held
+	space        bool // held
 }
 
 // takeInput snapshots the pending input and clears the edge flags.
@@ -185,6 +202,9 @@ func (w *nativeWindow) takeInput() windowInput {
 		mouseY:       w.MouseY,
 		pressX:       w.PressX,
 		pressY:       w.PressY,
+		left:         w.KeyLeft,
+		right:        w.KeyRight,
+		space:        w.KeySpace,
 	}
 	// A held button is only a "press" on the first frame; keep MouseDown for
 	// the drag but stop re-emitting the press edge.
@@ -349,6 +369,18 @@ func setCursorPos(x, y int32) {
 	pSetCursorPos.Call(uintptr(x), uintptr(y))
 }
 
+// virtualScreenBounds returns the multi-monitor desktop rectangle as
+// [left, top, right, bottom].
+func virtualScreenBounds() [4]float32 {
+	metric := func(index uintptr) float32 {
+		v, _, _ := pGetSystemMetrics.Call(index)
+		return float32(int32(v))
+	}
+	left := metric(smXVirtualScreen)
+	top := metric(smYVirtualScreen)
+	return [4]float32{left, top, left + metric(smCxVirtualScreen), top + metric(smCyVirtualScreen)}
+}
+
 // windowRect returns the window's position and size.
 func (w *nativeWindow) windowRect() rect {
 	var r rect
@@ -462,6 +494,19 @@ func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmCaptureChanged:
 		if w != nil {
 			w.CaptureLost = true
+		}
+		return 0
+	case wmKeyDown, wmKeyUp:
+		if w != nil {
+			down := message == wmKeyDown
+			switch wParam {
+			case vkLeft:
+				w.KeyLeft = down
+			case vkRight:
+				w.KeyRight = down
+			case vkSpace:
+				w.KeySpace = down
+			}
 		}
 		return 0
 	case wmNcHitTest:

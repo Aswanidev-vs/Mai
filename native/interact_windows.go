@@ -96,6 +96,28 @@ func (r *renderer) handleInput(dt float32) {
 			r.emit("drag_released", partNone)
 		}
 	}
+
+	// Desktop physics: drags grab the body, arrow keys walk, space jumps.
+	if r.body != nil {
+		if r.interact.dragging && !r.body.Grabbed {
+			r.body.Grab()
+		}
+		if !r.interact.dragging && r.body.Grabbed {
+			r.body.Release(Vec2{})
+		}
+		dir := float32(0)
+		if in.left {
+			dir--
+		}
+		if in.right {
+			dir++
+		}
+		r.body.Walk(dir, false)
+		if in.space && !r.spaceHeld {
+			r.body.Jump()
+		}
+		r.spaceHeld = in.space
+	}
 }
 
 func (r *renderer) startDrag() {
@@ -133,6 +155,53 @@ func (r *renderer) showMenu() {
 
 func maxf(a, b float32) float32 {
 	return float32(math.Max(float64(a), float64(b)))
+}
+
+// setLocomotion switches the base clip with a short pose crossfade.
+func (r *renderer) setLocomotion(clip *animationClip) {
+	if clip == nil || r.idle.clip == clip {
+		return
+	}
+	if r.charData != nil {
+		r.prevPose = append(r.prevPose[:0], r.charData.Local...)
+		r.fadeLeft = 0.25
+	}
+	r.idle = playbackState{clip: clip, loop: true}
+}
+
+// blendPoses lerps the local pose toward target by t (translation/scale lerp,
+// rotation slerp).
+func blendPoses(from, to []nodeTRS, t float32) {
+	for i := range to {
+		if i >= len(from) {
+			return
+		}
+		to[i].Translation = [3]float32{
+			from[i].Translation[0] + (to[i].Translation[0]-from[i].Translation[0])*t,
+			from[i].Translation[1] + (to[i].Translation[1]-from[i].Translation[1])*t,
+			from[i].Translation[2] + (to[i].Translation[2]-from[i].Translation[2])*t,
+		}
+		to[i].Rotation = slerp4(from[i].Rotation, to[i].Rotation, t)
+		to[i].Scale = [3]float32{
+			from[i].Scale[0] + (to[i].Scale[0]-from[i].Scale[0])*t,
+			from[i].Scale[1] + (to[i].Scale[1]-from[i].Scale[1])*t,
+			from[i].Scale[2] + (to[i].Scale[2]-from[i].Scale[2])*t,
+		}
+	}
+}
+
+// enablePhysics attaches a desktop-physics body anchored to the window's feet.
+func (r *renderer) enablePhysics() {
+	if r.window == nil {
+		return
+	}
+	wr := r.window.windowRect()
+	w := float32(r.extent.Width)
+	h := float32(r.extent.Height)
+	r.body = &Body{
+		Width: w, Height: h, Facing: 1,
+		Feet: Vec2{X: float32(wr.Left) + w/2, Y: float32(wr.Top) + h},
+	}
 }
 
 // describeEvent is the log line for one interaction event.

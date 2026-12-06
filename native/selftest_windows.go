@@ -128,6 +128,33 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 	step()
 	drain()
 
+	// 6. Desktop physics (only when -physics is on).
+	if r.body != nil {
+		stepFrame := func() {
+			r.handleInput(1.0 / 60.0)
+			r.body.Step(1.0/60.0, nil, virtualScreenBounds())
+			r.poseCharacter(1.0 / 60.0)
+		}
+		startX := r.body.Feet.X
+		w.sendMessage(wmKeyDown, vkRight, 0)
+		for i := 0; i < 30; i++ {
+			stepFrame()
+		}
+		check("arrow key walks right", r.body.Feet.X > startX+5, fmt.Sprintf("%f -> %f", startX, r.body.Feet.X))
+		check("walking state", r.body.AnimationState() == "walk", r.body.AnimationState())
+		check("walk clip selected with a crossfade", r.idle.clip == r.walkClip && r.fadeLeft > 0,
+			fmt.Sprintf("clip match=%v fade=%f", r.idle.clip == r.walkClip, r.fadeLeft))
+		w.sendMessage(wmKeyUp, vkRight, 0)
+		stepFrame()
+
+		w.sendMessage(wmKeyDown, vkSpace, 0)
+		stepFrame()
+		check("space jumps", !r.body.Grounded && r.body.Vel.Y < 0, fmt.Sprintf("grounded=%v vy=%f", r.body.Grounded, r.body.Vel.Y))
+		check("jump state", r.body.AnimationState() == "jump", r.body.AnimationState())
+		w.sendMessage(wmKeyUp, vkSpace, 0)
+		stepFrame()
+	}
+
 	if fails == 0 {
 		fmt.Println("SELFTEST PASS")
 	} else {

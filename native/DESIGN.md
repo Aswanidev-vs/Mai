@@ -427,7 +427,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
 | 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones and head-pat reaction verified; audio-driven lip sync pending |
-| 6 | Desktop physics | planned |
+| 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | planned |
 | 8 | Go integration (WS + Renderer interface) | planned |
 | 9 | Migration: remove WebView2 renderer after acceptance tests | planned |
