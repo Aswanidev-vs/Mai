@@ -112,6 +112,27 @@ func (c *animationClip) applyOver(t float32, d *characterData, reset bool) {
 	}
 }
 
+// locomotionClip picks the base clip for the current body state. Walking is
+// horizontal, so the profile clip for the direction of travel is used when it
+// was loaded - playing the front walk while the window slides sideways is what
+// made her look like she was skating.
+func (r *renderer) locomotionClip() *animationClip {
+	state := r.body.AnimationState()
+	if state != "walk" && state != "run" {
+		return r.idleClip
+	}
+	if r.body.Facing < 0 && r.walkLeftClip != nil {
+		return r.walkLeftClip
+	}
+	if r.body.Facing > 0 && r.walkRightClip != nil {
+		return r.walkRightClip
+	}
+	if r.walkClip != nil {
+		return r.walkClip
+	}
+	return r.idleClip
+}
+
 // poseCharacter advances the idle and one-shot clips and rebuilds the joint
 // palette for this frame. Spring bones will hook in between posing and the
 // palette rebuild.
@@ -120,12 +141,7 @@ func (r *renderer) poseCharacter(dt float32) {
 	// Locomotion: the physics state selects the clip, crossfaded so a walk
 	// does not pop into idle.
 	if r.body != nil && r.charData != nil {
-		state := r.body.AnimationState()
-		want := r.idleClip
-		if (state == "walk" || state == "run") && r.walkClip != nil {
-			want = r.walkClip
-		}
-		r.setLocomotion(want)
+		r.setLocomotion(r.locomotionClip())
 	}
 	posed := false
 	if r.idle.clip != nil {
@@ -156,7 +172,11 @@ func (r *renderer) poseCharacter(dt float32) {
 	if r.companion != nil {
 		// Emotions, lip sync and the status head beat are overlays on the
 		// skeletal pose, so they resolve after the clip and before the joint
-		// palette is built.
+		// palette is built. Gaze eases toward the viewer first: the camera
+		// sits at mid-body height, so without it she stares over the user's
+		// head.
+		gazePitch, gazeYaw := r.gazeTarget()
+		r.companion.trackGaze(gazePitch, gazeYaw, dt)
 		r.companion.apply(d)
 	}
 	d.updateJointMatrices()

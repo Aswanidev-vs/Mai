@@ -510,6 +510,32 @@ func (r *renderer) characterCamera() camera {
 	}
 }
 
+// gazeTarget is the head pitch/yaw that points her face at the viewer's
+// camera. Positive pitch looks down and positive yaw turns toward +X; the
+// camera sits at mid-body height, so the pitch is what stops her staring over
+// the user's head. It uses last frame's joint matrices (one frame of lag).
+func (r *renderer) gazeTarget() (pitch, yaw float32) {
+	d := r.charData
+	if d == nil {
+		return 0, 0
+	}
+	node, ok := d.Humanoid["head"]
+	if !ok || node < 0 || node >= len(d.Global) {
+		return 0, 0
+	}
+	m := d.Global[node]
+	if m[15] == 0 {
+		return 0, 0
+	}
+	cam := r.characterCamera().Eye
+	dz := cam[2] - m[14]
+	if dz < 0.05 {
+		return 0, 0
+	}
+	return float32(math.Atan2(float64(m[13]-cam[1]), float64(dz))),
+		float32(math.Atan2(float64(cam[0]-m[12]), float64(dz)))
+}
+
 // characterViewProj is the projection used to draw the model.
 func (r *renderer) characterViewProj() mat4 {
 	c := r.characterCamera()

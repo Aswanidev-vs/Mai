@@ -124,8 +124,12 @@ type renderer struct {
 	tracker   *windowTracker
 	idleClip  *animationClip
 	walkClip  *animationClip
-	prevPose  []nodeTRS
-	fadeLeft  float32
+	// Directional walk clips: walking is horizontal, so the profile for the
+	// direction of travel reads better than the front walk.
+	walkLeftClip  *animationClip
+	walkRightClip *animationClip
+	prevPose      []nodeTRS
+	fadeLeft      float32
 
 	// Go core integration (Phase 8).
 	companion *companionState
@@ -143,6 +147,8 @@ type rendererOptions struct {
 	character *characterData
 	idle      *animationClip
 	walk      *animationClip
+	walkLeft  *animationClip
+	walkRight *animationClip
 	seek      float32
 	samples   uint32
 }
@@ -161,6 +167,8 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		r.idleClip = opts.idle
 	}
 	r.walkClip = opts.walk
+	r.walkLeftClip = opts.walkLeft
+	r.walkRightClip = opts.walkRight
 	if err := r.init(); err != nil {
 		r.destroy()
 		return nil, err
@@ -456,7 +464,12 @@ func (r *renderer) createSwapchain() error {
 // the pointer is dragging her, the drag owns the window position (the anchor
 // is synced from the window in handleInput), so it is not overwritten here.
 func (r *renderer) stepPhysics(dt float32, surf []Surface) {
+	wasGrounded := r.body.Grounded
+	impact := r.body.Vel.Y
 	r.body.Step(dt, surf, desktopBounds())
+	if !wasGrounded && r.body.Grounded && impact > 400 && r.companion != nil {
+		r.companion.onLanded(impact)
+	}
 	if !r.interact.dragging {
 		tl := r.body.WindowTopLeft()
 		r.window.moveTo(int32(tl.X), int32(tl.Y))

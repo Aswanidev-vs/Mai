@@ -3,6 +3,8 @@ package main
 import (
 	"math"
 	"testing"
+
+	vk "github.com/user/mai/native/third_party/vk"
 )
 
 func TestChannelSampleRotationSlerp(t *testing.T) {
@@ -88,5 +90,53 @@ func TestPlaybackLoopAndFinish(t *testing.T) {
 	}
 	if !finished {
 		t.Fatal("one-shot clip should finish")
+	}
+}
+
+func TestLocomotionClipUsesDirectionOfTravel(t *testing.T) {
+	front, left, right := &animationClip{}, &animationClip{}, &animationClip{}
+	r := &renderer{
+		body:          &Body{Walking: true, Facing: -1, Grounded: true},
+		idleClip:      &animationClip{},
+		walkClip:      front,
+		walkLeftClip:  left,
+		walkRightClip: right,
+	}
+	if got := r.locomotionClip(); got != left {
+		t.Fatalf("walking left = %p, want the left profile %p", got, left)
+	}
+	r.body.Facing = 1
+	if got := r.locomotionClip(); got != right {
+		t.Fatalf("walking right = %p, want the right profile %p", got, right)
+	}
+	// Without a directional clip the front walk is the fallback.
+	r.walkRightClip = nil
+	if got := r.locomotionClip(); got != front {
+		t.Fatalf("fallback = %p, want the front walk %p", got, front)
+	}
+	r.body.Walking = false
+	if got := r.locomotionClip(); got != r.idleClip {
+		t.Fatal("standing still should use the idle clip")
+	}
+}
+
+func TestGazeTargetLooksDownAtTheCamera(t *testing.T) {
+	head := identity4()
+	head[13] = 1.4 // head height in metres
+	r := &renderer{
+		charData: &characterData{
+			Humanoid:  map[string]int{"head": 0},
+			Global:    []mat4{head},
+			BoundsMin: [3]float32{-0.65, 0, -0.14},
+			BoundsMax: [3]float32{0.65, 1.535, 0.148},
+		},
+		extent: vk.Extent2D{Width: 520, Height: 720},
+	}
+	pitch, yaw := r.gazeTarget()
+	if pitch <= 0.1 {
+		t.Fatalf("pitch = %v, want a positive (downward) look toward the mid-body camera", pitch)
+	}
+	if yaw != 0 {
+		t.Fatalf("yaw = %v, want 0 for a centred head", yaw)
 	}
 }

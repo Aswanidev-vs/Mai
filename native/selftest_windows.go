@@ -168,8 +168,8 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 		for i := 0; i < 5; i++ {
 			stepFrame()
 		}
-		check("walk clip selected with a crossfade", r.idle.clip == r.walkClip && r.fadeLeft > 0,
-			fmt.Sprintf("clip match=%v fade=%f", r.idle.clip == r.walkClip, r.fadeLeft))
+		check("walk clip selected with a crossfade", r.idle.clip == r.locomotionClip() && r.fadeLeft > 0,
+			fmt.Sprintf("clip match=%v fade=%f", r.idle.clip == r.locomotionClip(), r.fadeLeft))
 		for i := 0; i < 25; i++ {
 			stepFrame()
 		}

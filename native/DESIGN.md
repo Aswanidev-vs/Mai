@@ -355,10 +355,25 @@ A pure Go simulation independent of rendering, stepped at a fixed 60 Hz:
 - When a supporting window disappears/minimizes, the surface vanishes and the
   character falls.
 
-Tuning (implemented): gravity 1500 px/s^2, jump 600 px/s, terminal fall speed
-900 px/s, so a jump clears ~120 px in ~0.8 s and a long fall accelerates
-instead of reading as a dropped sprite. While the pointer carries her, the
-body anchor follows the window, so she is dropped where the user lets go.
+Tuning (implemented): gravity 3200 px/s^2, jump 870 px/s, terminal fall speed
+1200 px/s, horizontal air drag 0.94 per 60 Hz frame, a 0.15 restitution
+rebound on hard landings and a 1400 px/s cap on the velocity she is thrown
+with. The constants are the shapes of a common 2D-pet reference set scaled to
+her 720 px height: a jump clears ~120 px in ~0.55 s and a long fall
+accelerates with weight instead of reading as a dropped sprite. While the
+pointer carries her, the body anchor follows the window, so she is dropped
+where the user lets go.
+
+### Gaze and locomotion clips
+
+The camera sits at mid-body height, which made her stare over the viewer's
+head. `gazeTarget` computes the pitch/yaw from the head joint to the camera,
+and `trackGaze` eases it with the reference look-at's clamp (~35 degrees) before
+the head pose is applied. Walking is horizontal, so `locomotionClip` plays the
+left/right profile VRMA for the direction of travel (`-walk-left`,
+`-walk-right`) and falls back to `-walk`; playing the front walk while the
+window slides sideways is what read as skating. Hard landings trigger a
+startled face and a short nod.
 
 ### Autonomous behavior
 
@@ -517,7 +532,7 @@ readback and no `vkCmdResolveImage`. At 4x a presented overlay frame gains
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
-| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction and audio-driven lip sync verified; gaze/look-at and MToon matcap/rim/outline remain |
+| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction, audio-driven lip sync and head gaze toward the viewer verified; eye-bone gaze and MToon matcap/rim/outline remain |
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
 | 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub and the live Go core**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`), the thinking head pose observed, reconnect test, and `companion.interaction` reaches the hub. In the live run the PCM streams *after* `chat.response`, so the first chunk corrects the text duration and its RMS windows feed the playing sentence; a legacy whole-reply `done:true` is ignored for lip-sync. See §10 |

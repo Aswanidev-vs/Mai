@@ -225,3 +225,34 @@ func TestFallSpeedIsCappedAndNatural(t *testing.T) {
 		t.Fatalf("first frame fall speed = %f, want 0 < v < %f", start.Vel.Y, maxFallPx)
 	}
 }
+
+func TestHardLandingBouncesSubtly(t *testing.T) {
+	b := testBody(799)
+	b.Vel.Y = 1000
+	b.Grounded = false
+	b.Step(1.0/60.0, nil, testBounds) // cross the floor at 800
+	if b.Grounded {
+		t.Fatal("a hard landing should rebound instead of stopping dead")
+	}
+	if b.Vel.Y >= 0 || b.Vel.Y > -bounceMinSpeedPx*0.5 {
+		t.Fatalf("rebound velocity = %v, want a small upward bounce", b.Vel.Y)
+	}
+	// The rebound decays and she settles on the floor.
+	for i := 0; i < 120; i++ {
+		b.Step(1.0/60.0, nil, testBounds)
+	}
+	if !b.Grounded || b.Feet.Y != testBounds[3] {
+		t.Fatalf("did not settle: grounded=%v feet=%v", b.Grounded, b.Feet.Y)
+	}
+}
+
+func TestAirDragBleedsHorizontalMomentum(t *testing.T) {
+	b := testBody(100)
+	b.Vel = Vec2{X: 500, Y: 0}
+	b.Grounded = false
+	b.Step(1.0/60.0, nil, testBounds)
+	want := float32(500) * airDragPerFrame
+	if diff := b.Vel.X - want; diff > 1 || diff < -1 {
+		t.Fatalf("horizontal velocity after one airborne frame = %v, want ~%v", b.Vel.X, want)
+	}
+}

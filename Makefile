@@ -95,6 +95,8 @@ companion-native: build
 		-vrm internal/server/static/assets/mai.vrm \
 		-vrma internal/server/static/assets/idle_loop.vrma \
 		-walk internal/server/static/assets/walk-front.vrma \
+		-walk-left internal/server/static/assets/walk-left-profile.vrma \
+		-walk-right internal/server/static/assets/walk-right-profile.vrma \
 		-ws ws://127.0.0.1:8080/ws \
 		$(if $(WS_TOKEN),-token $(WS_TOKEN)) \
 		$(if $(NATIVE_GPU),-gpu $(NATIVE_GPU)) $(NATIVE_FLAGS)

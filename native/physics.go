@@ -51,16 +51,21 @@ type Body struct {
 }
 
 // Physics tuning (pixels, seconds). Gravity and the terminal fall speed are
-// sized for a 720 px companion: a jump clears ~120 px and lasts ~0.8 s, and a
-// long fall tops out well below the old 1400 px/s so it reads as a character
-// falling rather than a dropped sprite.
+// scaled for a 720 px / ~1.6 m companion: a jump clears ~120 px in ~0.55 s,
+// long falls accelerate to a readable cap, and airborne horizontal motion
+// bleeds off instead of gliding. The reference set the user supplied assumes
+// a 150-250 px character; these are the same shapes scaled to her size.
 const (
-	gravityPx      = 1500.0
-	walkSpeedPx    = 90.0
-	runSpeedPx     = 220.0
-	jumpSpeedPx    = 600.0
-	maxFallPx      = 900.0
-	maxStepSeconds = 1.0 / 30.0
+	gravityPx         = 3200.0
+	walkSpeedPx       = 90.0
+	runSpeedPx        = 220.0
+	jumpSpeedPx       = 870.0
+	maxFallPx         = 1200.0
+	airDragPerFrame   = 0.94 // horizontal momentum decay per 60 Hz airborne frame
+	bounceRestitution = 0.15 // subtle rebound on a hard landing
+	bounceMinSpeedPx  = 300.0
+	throwVelocityCap  = 1400.0
+	maxStepSeconds    = 1.0 / 30.0
 )
 
 // Jump launches the body upward. Only meaningful when grounded.
@@ -140,7 +145,8 @@ func (b *Body) Step(dt float32, surfaces []Surface, bounds [4]float32) {
 	} else if b.Grounded {
 		b.Vel.X = 0 // friction stops her on the spot
 	} else {
-		b.Vel.X *= 0.999
+		// Air drag: 0.94 per 60 Hz frame, frame-rate independent.
+		b.Vel.X *= float32(math.Pow(airDragPerFrame, float64(dt*60)))
 	}
 
 	// Gravity.
@@ -208,6 +214,7 @@ func (b *Body) Step(dt float32, surfaces []Surface, bounds [4]float32) {
 			}
 		}
 		if landed != nil {
+			impact := b.Vel.Y
 			b.Feet.Y = landed.Top
 			b.Vel.Y = 0
 			if !b.Grounded {
@@ -216,11 +223,18 @@ func (b *Body) Step(dt float32, surfaces []Surface, bounds [4]float32) {
 			}
 			b.Grounded = true
 			b.Surface = landed
+			if impact > bounceMinSpeedPx {
+				// Subtle rebound so a hard drop has weight instead of
+				// stopping dead.
+				b.Vel.Y = -impact * bounceRestitution
+				b.Grounded = false
+			}
 		}
 	}
 
 	// Floor: the bottom of the desktop is always a surface.
 	if b.Feet.Y >= bounds[3] {
+		impact := b.Vel.Y
 		b.Feet.Y = bounds[3]
 		b.Vel.Y = 0
 		if !b.Grounded {
@@ -229,6 +243,10 @@ func (b *Body) Step(dt float32, surfaces []Surface, bounds [4]float32) {
 		}
 		b.Grounded = true
 		b.Surface = &Surface{Left: bounds[0], Right: bounds[2], Top: bounds[3]}
+		if impact > bounceMinSpeedPx {
+			b.Vel.Y = -impact * bounceRestitution
+			b.Grounded = false
+		}
 	}
 
 	// Sitting: resting on a surface without movement for a while.

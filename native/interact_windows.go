@@ -23,6 +23,7 @@ type interactionState struct {
 	startCursor  point
 	lastCursor   point
 	startWindow  rect
+	dragVel      Vec2 // pointer speed in px/s, smoothed from move deltas
 	headPatTimer float32
 	headPats     int
 }
@@ -116,7 +117,8 @@ func (r *renderer) handleInput(dt float32) {
 			r.body.Grab()
 		}
 		if !r.interact.dragging && r.body.Grabbed {
-			r.body.Release(Vec2{})
+			r.body.Release(r.interact.dragVel)
+			r.interact.dragVel = Vec2{}
 		}
 		dir := float32(0)
 		if in.left {
@@ -141,6 +143,7 @@ func (r *renderer) startDrag() {
 	r.interact.dragging = true
 	r.interact.startCursor, _ = cursorPos()
 	r.interact.lastCursor = r.interact.startCursor
+	r.interact.dragVel = Vec2{}
 	r.interact.startWindow = r.window.windowRect()
 	r.window.setCapture(true)
 }
@@ -153,16 +156,29 @@ func (r *renderer) moveDrag() {
 	dx := cur.X - r.interact.startCursor.X
 	dy := cur.Y - r.interact.startCursor.Y
 	r.window.moveTo(r.interact.startWindow.Left+dx, r.interact.startWindow.Top+dy)
-	// Per-event delta drives her carried reactions (surprise, dizzy wobble).
+	// Per-event delta drives her carried reactions (surprise, dizzy wobble)
+	// and the throw velocity she is released with.
+	stepX, stepY := float32(cur.X-r.interact.lastCursor.X), float32(cur.Y-r.interact.lastCursor.Y)
 	if r.companion != nil {
-		r.companion.onCarried(float32(cur.X-r.interact.lastCursor.X), float32(cur.Y-r.interact.lastCursor.Y))
+		r.companion.onCarried(stepX, stepY)
 	}
+	// Moves arrive once per rendered frame, so scale to px/s and smooth.
+	const blend = 0.5
+	r.interact.dragVel.X += (stepX*60 - r.interact.dragVel.X) * blend
+	r.interact.dragVel.Y += (stepY*60 - r.interact.dragVel.Y) * blend
 	r.interact.lastCursor = cur
 }
 
 func (r *renderer) endDrag() {
 	r.interact.dragging = false
 	r.window.setCapture(false)
+	// Cap the release velocity so a fast flick cannot fling her off screen.
+	speed := float32(math.Hypot(float64(r.interact.dragVel.X), float64(r.interact.dragVel.Y)))
+	if speed > throwVelocityCap {
+		k := throwVelocityCap / speed
+		r.interact.dragVel.X *= k
+		r.interact.dragVel.Y *= k
+	}
 }
 
 // showMenu opens the right-click companion menu and applies the choice.

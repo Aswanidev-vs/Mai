@@ -48,6 +48,8 @@ func main() {
 	seek := flag.Float64("seek", 0, "start the idle animation at this time (seconds)")
 	exprFlag := flag.String("expr", "", "set expressions for testing, e.g. aa=1,blink=0.5")
 	walkPath := flag.String("walk", "", "VRMA locomotion clip played while walking")
+	walkLeftPath := flag.String("walk-left", "", "VRMA walk clip played moving left (profile)")
+	walkRightPath := flag.String("walk-right", "", "VRMA walk clip played moving right (profile)")
 	physics := flag.Bool("physics", false, "enable desktop physics (gravity, walking, jumping)")
 	autopilot := flag.Bool("autopilot", true, "let the companion wander, perch and rest on her own (-physics only)")
 	windowSurfaces := flag.Bool("windows", false, "use desktop window top edges as platforms")
@@ -60,7 +62,7 @@ func main() {
 	debugCharacter = *verbose
 
 	var char *characterData
-	var idleClip, walkClip *animationClip
+	var idleClip, walkClip, walkLeftClip, walkRightClip *animationClip
 	if *vrmPath != "" {
 		var err error
 		if char, err = loadCharacter(*vrmPath); err != nil {
@@ -101,6 +103,23 @@ func main() {
 		}
 		walkClip = loadClip(*walkPath)
 	}
+	for _, dir := range []struct {
+		flag string
+		path string
+		dst  **animationClip
+	}{
+		{"-walk-left", *walkLeftPath, &walkLeftClip},
+		{"-walk-right", *walkRightPath, &walkRightClip},
+	} {
+		if dir.path == "" {
+			continue
+		}
+		if char == nil {
+			fmt.Fprintf(os.Stderr, "native: %s needs a model (-vrm)\n", dir.flag)
+			os.Exit(1)
+		}
+		*dir.dst = loadClip(dir.path)
+	}
 	if *exprFlag != "" && char != nil {
 		for _, kv := range strings.Split(*exprFlag, ",") {
 			name, val, ok := strings.Cut(kv, "=")
@@ -137,7 +156,7 @@ func main() {
 		r, err := newRenderer(rendererOptions{
 			validate: *validate, gpuIndex: *gpuIndex, offscreen: true, width: w, height: h,
 			present:   func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) },
-			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
+			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
@@ -176,14 +195,14 @@ func main() {
 			window: window, validate: *validate, gpuIndex: *gpuIndex,
 			offscreen: true, width: uint32(*width), height: uint32(*height),
 			present:   withFrameStats(dib.present(window)),
-			character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
+			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err == nil {
 			r.clearColor = [4]float32{0, 0, 0, 0}
 		}
 	} else {
 		r, err = newRenderer(rendererOptions{
-			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, seek: float32(*seek), samples: uint32(*msaa),
+			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
 		})
 	}
 	if err != nil {

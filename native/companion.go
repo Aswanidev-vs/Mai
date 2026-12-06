@@ -205,6 +205,10 @@ type companionState struct {
 	dizzy       float32 // 0..1, decays after the drop
 	wobblePhase float32
 
+	// Gaze toward the viewer, eased and clamped like a look-at rig.
+	gazePitch float32
+	gazeYaw   float32
+
 	// diagnostics
 	lastEvent string
 	logEvents bool
@@ -570,6 +574,26 @@ func (c *companionState) onDropped() {
 	c.emo.set("relaxed", 0.5)
 }
 
+// trackGaze eases the head toward the viewer. pitch is positive looking down
+// and yaw positive toward +X, both clamped to lookAtLimit like the reference
+// look-at rig, so an extreme head pose never snaps the neck.
+func (c *companionState) trackGaze(pitch, yaw, dt float32) {
+	const lookAtLimit = 0.6 // ~35 degrees
+	pitch = max32(-lookAtLimit, min32(lookAtLimit, pitch))
+	yaw = max32(-lookAtLimit, min32(lookAtLimit, yaw))
+	k := 1 - float32(math.Exp(-8*float64(dt)))
+	c.gazePitch += (pitch - c.gazePitch) * k
+	c.gazeYaw += (yaw - c.gazeYaw) * k
+}
+
+// onLanded reacts to a hard landing with a startled face and a short nod.
+func (c *companionState) onLanded(impact float32) {
+	strength := min32(1, impact/1200)
+	c.emo.set("surprised", 0.35+0.35*strength)
+	c.reaction = "nod"
+	c.reactionTime, c.reactionDuration = 0.35, 0.35
+}
+
 // react applies a local reaction to an interaction with the character. The
 // event is also forwarded to the core so the AI can acknowledge being petted.
 func (c *companionState) react(kind string) {
@@ -636,6 +660,8 @@ func (c *companionState) apply(d *characterData) {
 
 	// Head pose: status beat + the current reaction.
 	offset := c.poseNow
+	offset.Pitch += c.gazePitch
+	offset.Yaw += c.gazeYaw
 	if c.dizzy > 0.02 {
 		// Dizzy wobble: a decaying roll/yaw circle layered over the pose.
 		amp := 0.10 * c.dizzy

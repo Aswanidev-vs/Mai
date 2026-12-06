@@ -296,3 +296,39 @@ func TestCompanionDizzyWobblesHead(t *testing.T) {
 		t.Fatal("dizzy wobble did not tilt the head")
 	}
 }
+
+func TestCompanionGazeEasesAndClamps(t *testing.T) {
+	c := newCompanionState(nil)
+	// A huge request is clamped to the look-at limit, then eased in.
+	c.trackGaze(10, -10, 1.0/60.0)
+	if c.gazePitch > 0.6+1e-6 || c.gazePitch <= 0 {
+		t.Fatalf("gaze pitch = %v, want (0, 0.6]", c.gazePitch)
+	}
+	if c.gazeYaw < -0.6-1e-6 || c.gazeYaw >= 0 {
+		t.Fatalf("gaze yaw = %v, want [-0.6, 0)", c.gazeYaw)
+	}
+	first := c.gazePitch
+	c.trackGaze(0.6, 0, 1.0/60.0)
+	if c.gazePitch <= first {
+		t.Fatal("gaze did not ease toward the target")
+	}
+	for i := 0; i < 300; i++ {
+		c.trackGaze(0.6, 0, 1.0/60.0)
+	}
+	if math.Abs(float64(c.gazePitch-0.6)) > 0.01 || math.Abs(float64(c.gazeYaw)) > 0.01 {
+		t.Fatalf("gaze did not converge: pitch=%v yaw=%v", c.gazePitch, c.gazeYaw)
+	}
+}
+
+func TestPositivePitchLooksDown(t *testing.T) {
+	// The gaze sign convention: a positive pitch must rotate the face's
+	// forward (+Z) vector downward, which is what gazeTarget asks for when the
+	// camera is below the head.
+	x, w := quatX(0.36)[0], quatX(0.36)[3]
+	// Rotate +Z by the quaternion: v' = v + w*t + q x t, t = 2*(q x v).
+	ty, tz := -2*x, float32(0) // 2 * (q.xyz x (0,0,1))
+	fy := ty*w + x*tz
+	if x < 0 || fy >= 0 {
+		t.Fatalf("forward after +pitch = (%.3f, %.3f), want x>0 and a downward y", x, fy)
+	}
+}
