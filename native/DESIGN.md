@@ -472,7 +472,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
 | 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`) and the thinking head pose observed; reconnect test; `companion.interaction` reaches the hub. See §10 |
-| 9 | Migration: remove WebView2 renderer after acceptance tests | planned |
+| 9 | Migration: remove WebView2 renderer after acceptance tests | partial: `make companion-native` builds `native.exe`, starts the hub and launches the native renderer against it, and `make stop-overlay` stops either host. The WebView2 overlay remains the default and is **not** removed until the live AI/ASR/TTS acceptance run passes; that run is currently blocked by a pre-existing sherpa/ONNX load failure in `mai.exe` on this machine (see §10) |
 
 ## 13. Prototype commands
 
@@ -488,6 +488,11 @@ go run . -validate -hidden -frames 3        # validation layer, no window
 go run . -gpu 0                # force the GPU that drives the display
 go test .                      # physics, tracker, interaction, animation, bridge, lip-sync tests
 ```
+
+From the repository root, `make companion-native` builds this module, starts the
+companion server and launches the renderer against
+`ws://127.0.0.1:8080/ws`. `make companion-virtual` remains the WebView2 path
+until the migration acceptance run passes.
 
 Shaders: `glslangValidator -V shaders/cube.vert -o shaders/cube_vs.spv` (and
 the fragment shader); the SPIR-V is committed and embedded, so no shader

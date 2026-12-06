@@ -1,7 +1,14 @@
 # Mai - Offline AI Assistant Makefile
 # Requires: Go 1.25+, GCC (for CGo), Git
 
-.PHONY: help build run companion companion-open companion-virtual native native-test stop stop-overlay kill kill-overlay clean test vet fmt deps update-models
+.PHONY: help build run companion companion-open companion-virtual companion-native native native-test stop stop-overlay kill kill-overlay clean test vet fmt deps update-models
+
+# Optional native renderer flags. On hybrid-GPU laptops where the discrete
+# device cannot present to the display (e.g. NVIDIA Optimus), pass the GPU index
+# that drives the panel: make companion-native NATIVE_GPU=0
+NATIVE_GPU ?=
+NATIVE_FLAGS ?=
+WS_TOKEN ?=
 
 # Default target
 help:
@@ -13,6 +20,7 @@ help:
 	@echo "  companion      - Build and run with companion Web UI (port 8080)"
 	@echo "  companion-open - Same as companion, opens browser on start"
 	@echo "  companion-virtual - Transparent desktop overlay showing the VRM on top of other apps"
+	@echo "  companion-native  - Native Vulkan companion driven by the companion server (opt-in)"
 	@echo "  native         - Build and run the native Vulkan companion prototype"
 	@echo "  native-test    - Offscreen render of the native prototype (writes native/frame.png)"
 	@echo "  stop           - Stop the overlay and the companion server"
@@ -86,6 +94,32 @@ companion-virtual: build
 	./transparent.exe --url http://localhost:8080/virtual/
 	@echo "Press Ctrl+C to stop"
 
+# Build and run the native Vulkan companion against the companion server.
+# Opt-in during migration: companion-virtual (WebView2) stays the default until
+# the native renderer passes the full live AI/ASR/TTS acceptance run.
+companion-native: build
+	@echo "Building the native Vulkan companion..."
+	cd native && go build -o ../native.exe .
+	@echo "Starting Mai with the companion server..."
+	./mai.exe --companion &
+	@echo "Waiting for server..."
+	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+		if curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/api/health 2>/dev/null | grep -q "200"; then \
+			echo "Server ready!"; \
+			break; \
+		fi; \
+		sleep 1; \
+	done
+	@echo "Starting the native companion renderer..."
+	./native.exe -overlay -physics -windows \
+		-vrm internal/server/static/assets/mai.vrm \
+		-vrma internal/server/static/assets/idle_loop.vrma \
+		-walk internal/server/static/assets/walk-front.vrma \
+		-ws ws://127.0.0.1:8080/ws \
+		$(if $(WS_TOKEN),-token $(WS_TOKEN)) \
+		$(if $(NATIVE_GPU),-gpu $(NATIVE_GPU)) $(NATIVE_FLAGS)
+	@echo "Press Ctrl+C to stop"
+
 # Build and run the native Vulkan companion prototype (Windows only).
 # Separate Go module: the Vulkan binding is vendored and patched for Windows.
 native:
@@ -97,13 +131,16 @@ native-test:
 	cd native && go run . -offscreen 640x480 -out frame.png
 	@echo "Wrote native/frame.png"
 
-# Stop only the overlay, leaving the companion server running.
+# Stop only the overlay, leaving the companion server running. This covers both
+# the WebView2 host (transparent.exe) and the native renderer (native.exe).
 # Git Bash/MSYS: the doubled slashes are deliberate; MSYS turns //IM into /IM.
 stop-overlay:
-	@echo "Stopping the transparent overlay..."
+	@echo "Stopping the desktop overlay..."
 	@taskkill //IM transparent.exe //T >/dev/null 2>&1 || true
+	@taskkill //IM native.exe //T >/dev/null 2>&1 || true
 	@sleep 1
 	@taskkill //IM transparent.exe //T //F >/dev/null 2>&1 || true
+	@taskkill //IM native.exe //T //F >/dev/null 2>&1 || true
 	@echo "Overlay stopped."
 
 # Stop the overlay first, then the companion server. Killing the server first
@@ -123,6 +160,7 @@ clean:
 	go clean ./...
 	rm -f mai.exe
 	rm -f transparent.exe
+	rm -f native.exe
 	rm -rf data/cache/*
 	@echo "Clean complete"
 

@@ -147,7 +147,7 @@ make stop-overlay
 make stop
 ```
 
-`make stop` depends on `make stop-overlay` on purpose. Killing the server first would leave the overlay open on WebView2's connection-refused page; stopping the overlay first avoids that. `make stop-overlay` terminates only `transparent.exe`.
+`make stop` depends on `make stop-overlay` on purpose. Killing the server first would leave the overlay open on WebView2's connection-refused page; stopping the overlay first avoids that. `make stop-overlay` terminates the overlay host (`transparent.exe`) or the native renderer (`native.exe`), whichever is running.
 
 To run the pieces manually:
 
@@ -157,6 +157,25 @@ go build -o transparent.exe ./transparent
 ./mai.exe --companion
 ./transparent.exe --url http://localhost:8080/virtual/
 ```
+
+### Native Vulkan Companion (opt-in)
+
+A second presentation path replaces WebView2 and Three.js with a native Go + Vulkan renderer (`native/`, a separate module). It renders the VRM offscreen and composites it through `UpdateLayeredWindow`, so the character is a real per-pixel transparent Win32 window: the head and body are hittable, empty pixels are click-through, and dragging is handled in-process. It connects to the same companion WebSocket as the browser overlay, so the AI/ASR/TTS core is unchanged.
+
+`make companion-native` builds `native.exe`, starts the companion server, and launches the native renderer against it. The WebView2 overlay remains the default during migration; the native path becomes the default only after the full live acceptance run passes.
+
+```bash
+# Native renderer driven by the companion server
+make companion-native
+
+# Hybrid laptops where the discrete GPU cannot present to the panel
+make companion-native NATIVE_GPU=0
+
+# Extra renderer flags, e.g. start at a different size
+make companion-native NATIVE_FLAGS="-w 400 -h 560"
+```
+
+The renderer can also run offline without the server (`native.exe -overlay -physics -windows -vrm ... -vrma ...`); interactions still animate locally, they just are not reported to the core.
 
 ---
 
