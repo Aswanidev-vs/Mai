@@ -75,7 +75,6 @@ test('audible chunks reach analyser and destination; muted chunks stay zero gain
 
 test('sentence duration is applied on its first scheduled chunk', async () => {
     const { player } = loadAudioPlayer();
-    player.beginVisemeUtterance();
     const durations = [];
     player.onChunkScheduled = duration => durations.push(duration);
     await player._playSmooth(pcmBase64(2205), 44100, false, true, 2.5);
@@ -86,7 +85,6 @@ test('sentence duration is applied on its first scheduled chunk', async () => {
 
 test('binary Int16Array chunks play without base64 decoding', async () => {
     const { player } = loadAudioPlayer();
-    player.beginVisemeUtterance();
     const pcm = new Int16Array([0, 16384, -16384, 32767]);
     await player._playSmooth(pcm, 16000, false, true, 0.25);
     assert.equal(player.audioContext.sources.length, 1);
@@ -151,4 +149,63 @@ test('done waits for the last scheduled source to end', async () => {
     player.audioContext.sources[0].onended();
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(ended, 1);
+});
+
+// PCM is scheduled far ahead of playback (the Go player bursts a whole
+// sentence), so the newest viseme schedule can describe a later sentence while
+// an earlier one is still audible. Schedules must stay bound to their segment.
+test('viseme schedules stay bound to their sentence when PCM is scheduled ahead', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const first = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+    const second = [{ t0: 0, t1: 1, viseme: 'ee', open: 1 }];
+
+    player.queueVisemeSchedule(first);
+    await player._playSmooth(new Int16Array(22050), 44100, false, true, 1.0);
+    // The next sentence is scheduled while the first is still playing.
+    player.queueVisemeSchedule(second);
+    await player._playSmooth(new Int16Array(22050), 44100, false, true, 2.0);
+
+    player.audioContext.currentTime = 0.25;
+    let state = player.getVisemeState();
+    assert.equal(state.segments, first);
+    assert.ok(Math.abs(state.phase - 0.25) < 1e-9, `expected 0.25, got ${state.phase}`);
+
+    player.audioContext.currentTime = 0.75;
+    state = player.getVisemeState();
+    assert.equal(state.segments, second);
+    assert.ok(Math.abs(state.phase - 0.125) < 1e-9, `expected 0.125, got ${state.phase}`);
+});
+
+test('a queued schedule splits sentences even when their durations match', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const first = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+    const second = [{ t0: 0, t1: 1, viseme: 'oh', open: 1 }];
+
+    player.queueVisemeSchedule(first);
+    await player._playSmooth(new Int16Array(22050), 44100, false, true, 1.0);
+    player.queueVisemeSchedule(second);
+    await player._playSmooth(new Int16Array(22050), 44100, false, true, 1.0);
+
+    player.audioContext.currentTime = 0.75;
+    assert.equal(player.getVisemeState().segments, second);
+});
+
+test('unmuted visemes follow the audible time; muted mirrors do not', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    player.audioContext.outputLatency = 0.1;
+    const schedule = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+
+    player.queueVisemeSchedule(schedule);
+    await player._playSmooth(new Int16Array(44100), 44100, false, false, 2.0);
+    player.audioContext.currentTime = 0.35;
+    // Audible time is 0.25 after subtracting outputLatency.
+    assert.ok(Math.abs(player.getVisemeState().phase - 0.125) < 1e-9);
+
+    const { player: mirror } = loadAudioPlayer({ autoEnd: false });
+    mirror.audioContext.outputLatency = 0.1;
+    mirror.queueVisemeSchedule(schedule);
+    await mirror._playSmooth(new Int16Array(44100), 44100, false, true, 2.0);
+    mirror.audioContext.currentTime = 0.35;
+    // The muted mirror follows the host speakers, not this context's output.
+    assert.ok(Math.abs(mirror.getVisemeState().phase - 0.175) < 1e-9);
 });

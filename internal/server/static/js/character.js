@@ -1285,7 +1285,12 @@ class CharacterRenderer {
     _updateLipSync(delta) {
         if (!this.vrm?.expressionManager) return;
 
-        const active = this.speaking && this.visemeSchedule && this.visemeSchedule.length > 0 && this.visemeDuration > 0;
+        // The schedule bound to the sentence under the playhead. Fall back to
+        // the latest prepared schedule when no audio player is attached.
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
+        const active = this.speaking && (viseme
+            || (this.visemeSchedule && this.visemeSchedule.length > 0 && this.visemeDuration > 0));
 
         // Initialize lip sync state if needed
         if (!this.lipSyncState) {
@@ -1344,9 +1349,13 @@ class CharacterRenderer {
         const silent = amp < LIP_SILENCE_VOL || now - this.lipSyncState.lastActiveAt > LIP_IDLE_MS;
 
         // The viseme schedule only picks WHICH vowel shape to show, not how open.
-        const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-        const phase = clamp(playhead / this.visemeDuration, 0, 1);
-        const seg = visemeSegmentAt(this.visemeSchedule, phase);
+        let seg = null;
+        if (viseme) {
+            seg = visemeSegmentAt(viseme.segments, viseme.phase);
+        } else if (this.visemeSchedule && this.visemeDuration > 0) {
+            const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
+            seg = visemeSegmentAt(this.visemeSchedule, clamp(playhead / this.visemeDuration, 0, 1));
+        }
         const currentVowel = seg ? Object.keys(VOWEL_MAP).find(k => VOWEL_MAP[k] === seg.viseme) : null;
 
         // Distribute openness to the active vowel (small neutral opening on
@@ -2262,14 +2271,13 @@ class CharacterRenderer {
         }
 
         // Subtle head tilt on questions (detected by viseme schedule ending)
-        if (this.visemeSchedule && this.visemeDuration > 0) {
-            const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-            const phase = playhead / this.visemeDuration;
-            // In the last 20% of speech, check if utterance ends with question
-            if (phase > 0.8 && this._lastUtteranceEndsWithQuestion) {
-                const head = h.getNormalizedBoneNode('head');
-                if (head) head.rotation.z += 0.015 * (phase - 0.8) * 5; // gentle tilt
-            }
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
+        const phase = viseme ? viseme.phase : (this.visemeDuration > 0
+            ? (this.audioPlayer ? this.audioPlayer.getPlayhead() : 0) / this.visemeDuration : 0);
+        if (phase > 0.8 && this._lastUtteranceEndsWithQuestion) {
+            const head = h.getNormalizedBoneNode('head');
+            if (head) head.rotation.z += 0.015 * (phase - 0.8) * 5; // gentle tilt
         }
 
         // Breathing increases during speech (using air to speak)
@@ -2300,8 +2308,11 @@ class CharacterRenderer {
     _updateSentencePitch(delta) {
         if (!this.speaking || !this.vrm?.humanoid) return;
 
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
         const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-        const phase = this.visemeDuration > 0 ? playhead / this.visemeDuration : 0;
+        const phase = viseme ? viseme.phase
+            : (this.visemeDuration > 0 ? playhead / this.visemeDuration : 0);
 
         // Detect sentence type from last prepared text
         const text = this._lastUtteranceText || '';

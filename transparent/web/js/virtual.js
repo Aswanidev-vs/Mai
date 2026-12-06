@@ -592,6 +592,7 @@ class VirtualOverlay {
         this.audio = null;
         this.ws = null;
         this.pendingAudio = [];
+        this.pendingSchedules = [];
 
         // Drag state
         this.dragging = false;
@@ -1211,6 +1212,10 @@ class VirtualOverlay {
         if (typeof buildVisemeSchedule !== 'function') return;
         const schedule = buildVisemeSchedule(text);
         this.visemeSchedule = schedule.segments;
+        // Bind the schedule to its sentence's audio segment when the player
+        // exists; otherwise hold it until the player is created.
+        if (this.audio) this.audio.queueVisemeSchedule(this.visemeSchedule);
+        else this.pendingSchedules.push(this.visemeSchedule);
     }
 
     setVisemeDuration(d) {
@@ -1248,7 +1253,12 @@ class VirtualOverlay {
     _updateLipSync(delta) {
         if (!this.vrm?.expressionManager) return;
         const em = this.vrm.expressionManager;
-        const active = this.speaking && this.visemeDuration > 0;
+        // The schedule bound to the sentence under the playhead. PCM is
+        // scheduled ahead of playback, so the newest transcript may already
+        // describe a later sentence.
+        const viseme = this.audio && typeof this.audio.getVisemeState === 'function'
+            ? this.audio.getVisemeState() : null;
+        const active = this.speaking && (viseme || this.visemeDuration > 0);
 
         if (!active) {
             if (this.lipRelease.remainingMs > 0) {
@@ -1286,9 +1296,11 @@ class VirtualOverlay {
         // duration the mouth holds the final viseme rather than restarting the
         // sentence from the top.
         const phase = this.visemeDuration > 0 ? clamp(playhead / this.visemeDuration, 0, 1) : 0;
-        const seg = (typeof visemeSegmentAt === 'function' && this.visemeSchedule)
-            ? visemeSegmentAt(this.visemeSchedule, phase)
-            : null;
+        const seg = viseme
+            ? (typeof visemeSegmentAt === 'function'
+                ? visemeSegmentAt(viseme.segments, viseme.phase) : null)
+            : (typeof visemeSegmentAt === 'function' && this.visemeSchedule
+                ? visemeSegmentAt(this.visemeSchedule, phase) : null);
 
         let openness = this.lipEnv * 1.2;
         let vowel = null;
@@ -1437,6 +1449,10 @@ class VirtualOverlay {
             this.audio.queueChunk(chunk.audio, chunk.sample_rate, chunk.done, true, chunk.duration);
         }
         this.pendingAudio.length = 0;
+        for (const schedule of this.pendingSchedules) {
+            this.audio.queueVisemeSchedule(schedule);
+        }
+        this.pendingSchedules.length = 0;
     }
 
     // ── Input ───────────────────────────────────────────────────────────────

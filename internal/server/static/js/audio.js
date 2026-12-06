@@ -11,11 +11,16 @@ class AudioPlayer {
         this.onChunkScheduled = null;
         this._draining = false;
         this._generation = 0;
-        this._visemeSentencePending = false;
 
         // Playback clock for viseme-accurate lip sync
         this._utteranceStartCtx = null;
         this._knownDuration = 0;
+
+        // Sentence segments on the AudioContext timeline. PCM is scheduled far
+        // ahead of playback, so each scheduled sentence keeps its own viseme
+        // schedule instead of sharing one global "latest wins" value.
+        this._segments = [];
+        this._visemeSchedules = [];   // { segments, segment } waiting to bind
 
         // Back-to-back scheduling
         this._nextStartTime = 0;       // AudioContext time when next chunk should start
@@ -114,7 +119,7 @@ class AudioPlayer {
         if (!this.playing && this.queue.length > 0) {
             this.playing = true;
             if (this.audioContext) {
-                this._utteranceStartCtx = this.audioContext.currentTime;
+                this._utteranceStartCtx = null;
                 this._nextStartTime = this.audioContext.currentTime;
             }
             // New utterance: restart the viseme clock so getKnownDuration()
@@ -162,6 +167,8 @@ class AudioPlayer {
             this._utteranceStartCtx = null;
             this._nextStartTime = 0;
             this._lastSourceEnd = null;
+            this._segments = [];
+            this._visemeSchedules = [];
             if (this.onSpeakingEnd) this.onSpeakingEnd();
             // A chunk queued while we waited for the tail belongs to the next
             // utterance; nothing else will start a drain for it.
@@ -216,17 +223,15 @@ class AudioPlayer {
                 // reported duration, so the playhead drifted ahead of the sound.
                 this._nextStartTime = startTime + chunkDuration;
 
-                // A transcript sentence boundary resets the viseme phase, but its
-                // clock can start only when that sentence's first PCM is scheduled.
-                // Network latency between the two notifications must not accumulate.
-                if (this._visemeSentencePending) {
-                    this._visemeSentencePending = false;
-                    this._utteranceStartCtx = startTime;
-                    this._knownDuration = 0;
-                }
-                // The backend repeats the complete sentence duration on every PCM
-                // chunk. Prefer it over a running sum so the first chunk already
-                // maps the full text schedule to the full audio timeline.
+                // Group this chunk into its sentence segment and bind the
+                // transcript's viseme schedule to it. The backend repeats the
+                // complete sentence duration on every PCM chunk, so a duration
+                // change marks a new sentence even when it was scheduled while
+                // the previous one was still playing.
+                this._noteScheduledChunk(startTime, chunkDuration, durationSeconds, muted);
+                // Prefer the backend's full-sentence duration over a running
+                // sum so the first chunk already maps the full text schedule to
+                // the full audio timeline.
                 this._knownDuration = durationSeconds > 0 ? durationSeconds : this._knownDuration + chunkDuration;
                 if (this.onChunkScheduled) this.onChunkScheduled(this._knownDuration);
 
@@ -338,26 +343,110 @@ class AudioPlayer {
         this._activeSources = [];
         this._pcmWindows = [];
         this._lastSourceEnd = null;
+        this._segments = [];
+        this._visemeSchedules = [];
         this.playing = false;
         this._draining = false;
         this._utteranceStartCtx = null;
         this._knownDuration = 0;
         this._nextStartTime = 0;
-        this._visemeSentencePending = false;
         if (this.onSpeakingEnd) this.onSpeakingEnd();
     }
 
-    // Begin a new sentence on the existing turn's audio timeline. The backend
-    // announces each sentence immediately before its PCM, so the text-derived
-    // schedule must be normalized to that sentence rather than the whole reply.
-    beginVisemeUtterance() {
-        this._visemeSentencePending = true;
+    // Register the viseme schedule for one spoken sentence. Schedules are
+    // bound in arrival order to the sentence segments as their PCM is
+    // scheduled, so a schedule that arrives before (or after) its audio still
+    // lands on the right sentence.
+    queueVisemeSchedule(segments) {
+        if (!segments || segments.length === 0) return;
+        this._visemeSchedules.push({ segments, segment: null });
+        this._bindVisemeSchedules();
+    }
+
+    _bindVisemeSchedules() {
+        const now = this.audioContext ? this.audioContext.currentTime : 0;
+        for (const entry of this._visemeSchedules) {
+            if (entry.segment !== null) continue;
+            // Earliest live unbound segment: a schedule that arrives late must
+            // not steal the next sentence's segment from a finished one.
+            const seg = this._segments.find((s) => s.schedule === null && s.endTime > now - 0.05);
+            if (!seg) break;
+            seg.schedule = entry.segments;
+            entry.segment = seg;
+        }
+        this._visemeSchedules = this._visemeSchedules.filter((e) => e.segment === null);
+    }
+
+    // Sentence boundaries come from the backend's per-sentence duration: every
+    // chunk of a sentence repeats the same value, and the next sentence has a
+    // different one. A queued schedule is a second signal, so two sentences
+    // with an identical duration still split correctly.
+    _noteScheduledChunk(startTime, chunkDuration, durationSeconds, muted) {
+        const duration = durationSeconds > 0 ? durationSeconds : 0;
+        const last = this._segments[this._segments.length - 1];
+        const pendingSchedule = this._visemeSchedules.length > 0;
+        const durationChanged = !!(last && duration > 0 && last.duration > 0
+            && Math.abs(last.duration - duration) > 0.05);
+        const startsNew = !last
+            || durationChanged
+            || (pendingSchedule && !!last.schedule && startTime >= last.endTime - 0.05);
+        if (startsNew) {
+            const seg = {
+                startTime,
+                endTime: startTime + chunkDuration,
+                duration: duration || chunkDuration,
+                muted: !!muted,
+                schedule: null,
+            };
+            this._segments.push(seg);
+            if (this._utteranceStartCtx === null) this._utteranceStartCtx = startTime;
+            this._bindVisemeSchedules();
+            return;
+        }
+        last.endTime = startTime + chunkDuration;
+        if (duration > 0) last.duration = duration;
+    }
+
+    _segmentAt(t) {
+        for (const seg of this._segments) {
+            if (t >= seg.startTime && t < seg.endTime) return seg;
+        }
+        return null;
+    }
+
+    // The time the user is actually hearing. AudioContext.currentTime is the
+    // render clock; the sound reaches the output device outputLatency later
+    // (Web Audio spec). A muted mirror follows the host speakers instead, so
+    // the browser's output latency does not apply there.
+    _audibleTime() {
+        if (!this.audioContext) return 0;
+        const raw = this.audioContext.currentTime;
+        const atRaw = this._segmentAt(raw);
+        const latency = atRaw && !atRaw.muted
+            ? (this.audioContext.outputLatency || this.audioContext.baseLatency || 0)
+            : 0;
+        return Math.max(0, raw - latency);
     }
 
     // ── Lip-sync playback clock ──
+    // Viseme schedule and phase for the sentence audible right now, or null
+    // between sentences. Renderers must use this instead of a global schedule:
+    // chunks are scheduled ahead of playback, so the newest transcript can
+    // already describe a later sentence.
+    getVisemeState() {
+        const at = this._audibleTime();
+        const seg = this._segmentAt(at);
+        if (!seg || !seg.schedule || !(seg.duration > 0)) return null;
+        return {
+            segments: seg.schedule,
+            phase: Math.max(0, Math.min(1, (at - seg.startTime) / seg.duration)),
+            duration: seg.duration,
+        };
+    }
+
     getPlayhead() {
         if (this._utteranceStartCtx === null || !this.audioContext) return 0;
-        return Math.max(0, this.audioContext.currentTime - this._utteranceStartCtx);
+        return Math.max(0, this._audibleTime() - this._utteranceStartCtx);
     }
 
     // 0..1 RMS of the decoded PCM actually under the playhead. The analyser
@@ -368,7 +457,7 @@ class AudioPlayer {
         // A suspended context is not advancing the playhead, so nothing is
         // actually playing: let the caller fall back to the analyser.
         if (!this.audioContext || this.audioContext.state !== 'running' || this._pcmWindows.length === 0) return 0;
-        const now = this.audioContext.currentTime;
+        const now = this._audibleTime();
         let win = null;
         for (const w of this._pcmWindows) {
             if (now >= w.startTime && now < w.endTime) { win = w; break; }
