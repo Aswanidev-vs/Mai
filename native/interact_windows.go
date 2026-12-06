@@ -64,6 +64,9 @@ func (r *renderer) handleInput(dt float32) {
 
 	if in.pressed {
 		part := r.pickAt(in.pressX, in.pressY)
+		if r.verbose {
+			fmt.Printf("[INPUT] press (%d,%d) part=%s\n", in.pressX, in.pressY, part)
+		}
 		switch {
 		case part == partNone:
 			// Transparent area: the OS routes the click elsewhere (for the

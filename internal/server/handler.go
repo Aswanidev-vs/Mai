@@ -35,6 +35,8 @@ func (h *Hub) HandleMessage(client *Client, raw []byte) {
 		if h.eventBus != nil {
 			h.eventBus.Publish(interfaces.Event{Type: "companion.audio.stop", Source: "ws-server", Payload: map[string]interface{}{"client": client.id}})
 		}
+	case MethodInteraction:
+		h.handleInteraction(client, msg)
 	default:
 		if msg.Method != "" {
 			h.sendError(client, msg.ID, -32601, "Method not found: "+msg.Method)
@@ -82,6 +84,35 @@ func (h *Hub) handleStateRequest(client *Client, msg WSMessage) {
 	}
 	result, _ := json.Marshal(StatusChangedParams{Status: status})
 	h.sendResult(client, msg.ID, result)
+}
+
+// handleInteraction publishes a character touch event so the orchestrator (or
+// a future memory hook) can react to it. The renderer already animated the
+// local reaction; this is the core's copy of what happened.
+func (h *Hub) handleInteraction(client *Client, msg WSMessage) {
+	var params InteractionParams
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		h.sendError(client, msg.ID, -32602, "Invalid params")
+		return
+	}
+	if params.Kind == "" {
+		h.sendError(client, msg.ID, -32602, "Empty kind")
+		return
+	}
+	if h.eventBus != nil {
+		h.eventBus.Publish(interfaces.Event{
+			Type:   MethodInteraction,
+			Source: "ws-server",
+			Payload: map[string]interface{}{
+				"kind":   params.Kind,
+				"part":   params.Part,
+				"client": client.id,
+			},
+		})
+	}
+	if msg.ID != "" {
+		h.sendResult(client, msg.ID, json.RawMessage(`{"ok":true}`))
+	}
 }
 
 func (h *Hub) handleConfigUpdate(client *Client, msg WSMessage) {

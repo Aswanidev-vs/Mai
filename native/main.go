@@ -49,6 +49,8 @@ func main() {
 	walkPath := flag.String("walk", "", "VRMA locomotion clip played while walking")
 	physics := flag.Bool("physics", false, "enable desktop physics (gravity, walking, jumping)")
 	windowSurfaces := flag.Bool("windows", false, "use desktop window top edges as platforms")
+	wsURL := flag.String("ws", "", "companion WebSocket URL, e.g. ws://127.0.0.1:8080/ws (empty = offline)")
+	wsToken := flag.String("token", "", "companion server token for -ws (sent as the token query parameter)")
 	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
 	selftest := flag.Bool("selftest", false, "run the synthetic-input interaction self-test and exit")
 	flag.Parse()
@@ -189,6 +191,18 @@ func main() {
 	r.verbose = *verbose
 	if *physics {
 		r.enablePhysics()
+	}
+	var coreBridge *bridge
+	if *wsURL != "" {
+		coreBridge = newBridge(*wsURL, *wsToken)
+		r.companion = newCompanionState(coreBridge)
+		r.companion.logEvents = *verbose
+		coreBridge.start()
+		defer coreBridge.close()
+	} else if char != nil {
+		// Offline: interactions still animate the character locally.
+		r.companion = newCompanionState(nil)
+		r.companion.logEvents = *verbose
 	}
 	if *windowSurfaces {
 		tracker, terr := newWindowTracker(window.HWnd)

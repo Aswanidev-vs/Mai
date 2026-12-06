@@ -153,6 +153,12 @@ func (r *renderer) poseCharacter(dt float32) {
 		blendPoses(r.prevPose, d.Local, clamp01(t))
 		r.fadeLeft -= dt
 	}
+	if r.companion != nil {
+		// Emotions, lip sync and the status head beat are overlays on the
+		// skeletal pose, so they resolve after the clip and before the joint
+		// palette is built.
+		r.companion.apply(d)
+	}
 	d.updateJointMatrices()
 	if len(d.SpringChains) > 0 {
 		// Springs react to the posed skeleton, then the palette is rebuilt
@@ -170,6 +176,10 @@ func (r *renderer) poseCharacter(dt float32) {
 		w := float32(0)
 		if t < blinkDuration {
 			w = float32(math.Sin(float64(t / blinkDuration * math.Pi)))
+		}
+		// A big smile already squints the eyes; blinking over it looks wrong.
+		if d.ExprWeights["happy"] > 0.6 {
+			w = 0
 		}
 		d.setExpression("blink", w)
 		d.blendMorphs()

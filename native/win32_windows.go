@@ -44,6 +44,7 @@ var (
 	pReleaseCapture                = user32.NewProc("ReleaseCapture")
 	pGetWindowLongPtrW             = user32.NewProc("GetWindowLongPtrW")
 	pSetWindowLongPtrW             = user32.NewProc("SetWindowLongPtrW")
+	pIsIconic                      = user32.NewProc("IsIconic")
 	pCreatePopupMenu               = user32.NewProc("CreatePopupMenu")
 	pAppendMenuW                   = user32.NewProc("AppendMenuW")
 	pTrackPopupMenu                = user32.NewProc("TrackPopupMenu")
@@ -58,7 +59,10 @@ const (
 )
 
 const (
-	wsOverlappedWindow = 0x00CF0000
+	// WS_OVERLAPPEDWINDOW without WS_THICKFRAME/WS_MAXIMIZEBOX: the companion
+	// is a fixed-size character window, and a user resize would force a
+	// swapchain recreation mid-animation for no benefit.
+	wsOverlappedWindow = 0x00CF0000 &^ (0x00040000 | 0x00010000)
 	wsPopup            = 0x80000000
 	wsVisible          = 0x10000000
 	wsExTopmost        = 0x00000008
@@ -331,6 +335,17 @@ func (w *nativeWindow) destroy() {
 		pDestroyWindow.Call(w.HWnd)
 		w.HWnd = 0
 	}
+}
+
+// minimized reports whether the window is iconic. Rendering a minimized
+// swapchain can produce a zero-sized surface and a driver fault on some AMD
+// builds, so the draw loop skips frames while it is true.
+func (w *nativeWindow) minimized() bool {
+	if w == nil || w.HWnd == 0 {
+		return false
+	}
+	r, _, _ := pIsIconic.Call(w.HWnd)
+	return r != 0
 }
 
 // screenToClient converts screen coordinates to client coordinates.

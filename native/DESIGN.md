@@ -396,23 +396,51 @@ The sit state uses the idle clip because the asset set has no sit VRMA.
 
 ## 10. Go core integration
 
-The renderer stays a separate process (or an importable package later) and
-communicates over the existing companion WebSocket where possible:
+Implemented in `bridge.go`, `core_protocol.go`, `companion.go`, `lipsync.go`
+and `renderer_api.go` (Phase 8). The native renderer is another client of the
+existing companion hub — the same socket the browser overlay uses — so the Go
+AI/ASR/TTS core, event bus, presence and protocol types are unchanged.
 
-Go -> renderer (already existing notification names): `companion.phase`,
-`emotion.mai`, `emotion.detected`, `companion.prosody`, `tts.chunk` (binary),
-`companion.action`, `companion.dance`, `companion.automation`.
+Go -> renderer (received and applied):
 
-Renderer -> Go (new JSON-RPC client messages on the same socket):
-`character.clicked`, `character.head_patted`, `character.drag_started`,
-`character.drag_released`, `character.surface_landed`,
-`character.surface_lost`, `character.animation_finished`.
+- `status.changed` and `companion.presence` (reconnect snapshot: phase,
+  emotion, intensity).
+- `companion.phase` (`listening`, `thinking`, `speaking`, `interrupted`,
+  `idle`, `wake`): selects the head status pose, speaking state and mouth.
+- `emotion.mai` and `emotion.detected`: crossfade the expression map mirrored
+  from the overlay's `EMOTION_MAP`; after 4 s without speech she relaxes to
+  neutral, and speaking suspends that reset.
+- `companion.prosody` (pause ratio, pitch variance) is received; the current
+  text scheduler ignores it because the PCM envelope already carries measured
+  loudness, but it is kept for head-beat tuning.
+- `chat.response` marks the exact moment a sentence's audio starts, so it
+  binds that sentence's viseme schedule; text is mapped to VRM mouth shapes
+  with the browser's vowel/punctuation rules.
+- Binary TTS frames (tag `0x54`, same 14-byte header) are folded into a 40 ms
+  RMS envelope per sentence. Because synthesis is prefetched, the envelope is
+  cut when the accumulated sample count reaches `duration_seconds * sample
+  rate` and applied when playback starts, so audio level and mouth shape stay
+  on the playback timeline instead of the packet-arrival timeline.
+- `companion.action` / `companion.dance`: expression + head beat reaction. The
+  asset set has no action VRMA, so nothing pretends to be a full dance clip.
+- `companion.automation` is not consumed yet: desktop automation gestures are
+  choreography the native character does not implement (Phase 9 scope).
 
-This keeps the protocol independent of Vulkan: the renderer is just another WS
-client of the existing hub, exactly like the browser overlay is today. A
-Go-native `Renderer` interface (`SetEmotion`, `PlayAnimation`, `SetLipSync`,
-`MoveCharacter`, ...) is defined in `native/renderer_api.go` for in-process
-use once the renderer becomes a package.
+Renderer -> Go: one new client method, `companion.interaction` with
+`{kind, part}`. `internal/server/handler.go` publishes it as a
+`companion.interaction` bus event so the core can acknowledge head pats,
+double clicks and drags. The renderer sends `head_patted`, `double_click`,
+`drag_started`, `drag_released` and `menu`.
+
+Transport details: `-ws ws://127.0.0.1:8080/ws -token ...` (token as the query
+parameter the hub already accepts). The client reconnects with bounded
+exponential backoff (1 s doubling to 30 s, reset after a successful dial) and
+never blocks the render thread: notifications go through a bounded channel
+drained every frame, interactions through a bounded outbound queue.
+
+`native/renderer_api.go` defines the small `Renderer` interface
+(`SetEmotion`, `SetPhase`, `SetLipSync`, `PlayAction`) that `companionState`
+implements, so an in-process core can drive the character later without JSON.
 
 ---
 
@@ -440,10 +468,10 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
-| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones and head-pat reaction verified; audio-driven lip sync pending |
+| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction and audio-driven lip sync verified; gaze/look-at and MToon matcap/rim/outline remain |
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
-| 8 | Go integration (WS + Renderer interface) | planned |
+| 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`) and the thinking head pose observed; reconnect test; `companion.interaction` reaches the hub. See §10 |
 | 9 | Migration: remove WebView2 renderer after acceptance tests | planned |
 
 ## 13. Prototype commands
@@ -454,10 +482,11 @@ go run . -info                 # enumerate Vulkan devices
 go run .                       # window with the spinning cube
 go run . -overlay -w 320 -h 480 # transparent click-through layered overlay
 go run . -overlay -physics -windows -vrm ... -vrma ... # desktop pet on window edges
+go run . -overlay -physics -windows -vrm ... -vrma ... -ws ws://127.0.0.1:8080/ws # driven by the Go core
 go run . -offscreen 640x480 -out frame.png   # headless render + PNG readback
 go run . -validate -hidden -frames 3        # validation layer, no window
 go run . -gpu 0                # force the GPU that drives the display
-go test .                      # physics, tracker, interaction, animation tests
+go test .                      # physics, tracker, interaction, animation, bridge, lip-sync tests
 ```
 
 Shaders: `glslangValidator -V shaders/cube.vert -o shaders/cube_vs.spv` (and

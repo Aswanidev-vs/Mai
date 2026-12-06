@@ -8,6 +8,7 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -16,6 +17,11 @@ import (
 
 	vk "github.com/user/mai/native/third_party/vk"
 )
+
+// errZeroExtent means the window surface reported no drawable area (for
+// example while a window is being shown or restored). The frame is skipped
+// instead of creating a zero-sized image, which faults inside some drivers.
+var errZeroExtent = errors.New("zero swapchain extent")
 
 //go:embed shaders/cube_vs.spv
 var cubeVertSPV []byte
@@ -116,6 +122,9 @@ type renderer struct {
 	walkClip  *animationClip
 	prevPose  []nodeTRS
 	fadeLeft  float32
+
+	// Go core integration (Phase 8).
+	companion *companionState
 }
 
 // rendererOptions configures one renderer instance.
@@ -333,6 +342,12 @@ func (r *renderer) init() error {
 	if err := r.createSwapchain(); err != nil {
 		return err
 	}
+	// Per-frame synchronization is independent of the swapchain, so it is
+	// allocated once here and survives swapchain recreation. (Allocating it
+	// with the swapchain would zero these slices on every resize and make the
+	// next vkWaitForFences call fault on a null handle.)
+	r.imageAvailable = make([]vk.Semaphore, framesInFlight)
+	r.inFlight = make([]vk.Fence, framesInFlight)
 	for i := 0; i < framesInFlight; i++ {
 		if r.imageAvailable[i], err = r.device.CreateSemaphore(); err != nil {
 			return err
@@ -350,11 +365,20 @@ func (r *renderer) createSwapchain() error {
 		return err
 	}
 	extent := caps.CurrentExtent
-	if extent.Width == math.MaxUint32 {
+	if extent.Width == math.MaxUint32 || extent.Width == 0 || extent.Height == 0 {
 		extent = vk.Extent2D{
 			Width:  clampU32(uint32(r.window.Width), caps.MinImageExtent.Width, caps.MaxImageExtent.Width),
 			Height: clampU32(uint32(r.window.Height), caps.MinImageExtent.Height, caps.MaxImageExtent.Height),
 		}
+	}
+	if extent.Width == 0 || extent.Height == 0 {
+		// Some drivers briefly report a zero surface while a window is being
+		// shown or restored. Never hand vkCreateImage a zero extent: that is a
+		// driver-level divide-by-zero on at least one AMD build.
+		return fmt.Errorf("%w (window %dx%d)", errZeroExtent, r.window.Width, r.window.Height)
+	}
+	if r.verbose {
+		fmt.Printf("[SWAP] extent=%dx%d window=%dx%d\n", extent.Width, extent.Height, r.window.Width, r.window.Height)
 	}
 	minCount := caps.MinImageCount + 1
 	if caps.MaxImageCount > 0 && minCount > caps.MaxImageCount {
@@ -398,8 +422,6 @@ func (r *renderer) createSwapchain() error {
 		}
 		r.renderFinished = append(r.renderFinished, sem)
 	}
-	r.imageAvailable = make([]vk.Semaphore, framesInFlight)
-	r.inFlight = make([]vk.Fence, framesInFlight)
 	return nil
 }
 
@@ -416,6 +438,13 @@ func (r *renderer) draw(angle float32) error {
 		}
 		r.lastFrame = time.Now()
 		r.handleInput(dt)
+		if r.companion != nil {
+			r.companion.drainInteractions(r.events)
+			r.companion.update(dt)
+			if r.verbose && r.frame%30 == 0 {
+				fmt.Printf("[CORE] %s\n", describeCompanion(r.companion))
+			}
+		}
 	}
 	if r.charData != nil {
 		r.poseCharacter(dt)
@@ -433,6 +462,10 @@ func (r *renderer) draw(angle float32) error {
 				r.body.AnimationState(), r.body.Grounded, len(surf))
 		}
 	}
+	if r.window != nil && r.window.minimized() {
+		// No drawable surface while iconic; skip before touching the swapchain.
+		return nil
+	}
 	if r.offscreen {
 		// Offscreen targets are single-shot: submit, wait, read back.
 		if err := r.recordAndSubmit(r.framebuffers[0], r.cmds[0], angle, 0, 0); err != nil {
@@ -447,12 +480,32 @@ func (r *renderer) draw(angle float32) error {
 	if err := r.device.WaitFence(r.inFlight[fi], math.MaxUint64); err != nil {
 		return err
 	}
+	if r.swapchain == 0 {
+		// A previous recreation failed (typically a transient zero extent).
+		// Rebuild before acquiring; the frame is skipped until the surface has
+		// a real size again.
+		if err := r.createSwapchain(); err != nil {
+			if errors.Is(err, errZeroExtent) {
+				return nil
+			}
+			return err
+		}
+	}
 	imgIndex, res := r.device.AcquireNextImage(r.swapchain, r.imageAvailable[fi], math.MaxUint64)
 	if r.verbose && r.frame < 5 {
 		fmt.Printf("frame %d: acquire=%s image=%d\n", r.frame, res, imgIndex)
 	}
 	if res == vk.ErrorOutOfDateKHR {
-		return r.recreateSwapchain()
+		if r.verbose {
+			fmt.Printf("[SWAP] acquire out of date, recreating (window %dx%d)\n", r.window.Width, r.window.Height)
+		}
+		if err := r.recreateSwapchain(); err != nil {
+			if errors.Is(err, errZeroExtent) {
+				return nil
+			}
+			return err
+		}
+		return nil
 	} else if !res.Ok() && res != vk.SuboptimalKHR {
 		return fmt.Errorf("acquire: %s", res)
 	}
@@ -468,7 +521,16 @@ func (r *renderer) draw(angle float32) error {
 		fmt.Printf("frame %d: present=%s\n", r.frame, pres)
 	}
 	if pres == vk.ErrorOutOfDateKHR || pres == vk.SuboptimalKHR {
-		return r.recreateSwapchain()
+		if r.verbose {
+			fmt.Printf("[SWAP] present %s, recreating (window %dx%d)\n", pres, r.window.Width, r.window.Height)
+		}
+		if err := r.recreateSwapchain(); err != nil {
+			if errors.Is(err, errZeroExtent) {
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 	r.frame++
 	return nil
@@ -538,6 +600,13 @@ func (r *renderer) recreateSwapchain() error {
 	}
 	r.device.DestroySwapchain(r.swapchain)
 	r.renderFinished, r.framebuffers, r.views = nil, nil, nil
+	// Clear the handles we just destroyed. If createSwapchain fails (for
+	// example a transient zero extent), draw sees swapchain == 0 and retries
+	// instead of acquiring from a dead swapchain, and destroy does not free
+	// the same handles twice.
+	r.swapchain = 0
+	r.depthView = 0
+	r.depth = vk.AllocImage{}
 	return r.createSwapchain()
 }
 
