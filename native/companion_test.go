@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -236,5 +237,62 @@ func TestCompanionInterruptedPhase(t *testing.T) {
 	}
 	if c.emo.target["surprised"] <= 0 {
 		t.Fatalf("interrupted did not raise surprise: %v", c.emo.target)
+	}
+}
+
+func TestCompanionCarryReactions(t *testing.T) {
+	c := newCompanionState(nil)
+	if c.carried {
+		t.Fatal("carried before any movement")
+	}
+	c.onCarried(-12, 0)
+	if !c.carried {
+		t.Fatal("picking her up did not set the carried state")
+	}
+	if c.emo.target["surprised"] <= 0 {
+		t.Fatalf("surprised = %v after pickup", c.emo.target["surprised"])
+	}
+	if c.dizzy <= 0 {
+		t.Fatal("a fast sideways swing should make her dizzy")
+	}
+	// A slow nudge must not add dizziness.
+	before := c.dizzy
+	c.onCarried(0, 1)
+	if c.dizzy != before {
+		t.Fatalf("slow movement changed dizzy %v -> %v", before, c.dizzy)
+	}
+	// Lifting her startles her more than the initial pickup.
+	before = c.emo.target["surprised"]
+	c.onCarried(0, -8)
+	if c.emo.target["surprised"] <= before {
+		t.Fatalf("surprised after a lift = %v, want more than %v", c.emo.target["surprised"], before)
+	}
+	c.onDropped()
+	if c.carried {
+		t.Fatal("still carried after the drop")
+	}
+	if c.emo.target["relaxed"] <= 0 {
+		t.Fatal("the drop did not relax her")
+	}
+	dizzy := c.dizzy
+	for i := 0; i < 120; i++ {
+		c.update(1.0 / 60.0)
+	}
+	if c.dizzy >= dizzy || c.dizzy > 0.2 {
+		t.Fatalf("dizzy did not decay: %v -> %v", dizzy, c.dizzy)
+	}
+}
+
+func TestCompanionDizzyWobblesHead(t *testing.T) {
+	c := newCompanionState(nil)
+	c.dizzy = 1
+	c.wobblePhase = math.Pi / 2 // sin = 1: maximum roll
+	d := &characterData{
+		Local:    []nodeTRS{{Rotation: [4]float32{0, 0, 0, 1}}},
+		Humanoid: map[string]int{"head": 0},
+	}
+	c.apply(d)
+	if d.Local[0].Rotation == [4]float32{0, 0, 0, 1} {
+		t.Fatal("dizzy wobble did not tilt the head")
 	}
 }

@@ -42,7 +42,7 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 	dragStep := func() {
 		r.handleInput(1.0 / 60.0)
 		if r.body != nil {
-			r.stepPhysics(1.0 / 60.0)
+			r.stepPhysics(1.0/60.0, nil)
 		}
 	}
 

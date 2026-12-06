@@ -205,3 +205,23 @@ func TestSittingOnAWindowEdge(t *testing.T) {
 		t.Fatalf("walk expected, got %s", s)
 	}
 }
+
+func TestFallSpeedIsCappedAndNatural(t *testing.T) {
+	b := testBody(0)
+	bounds := [4]float32{0, 0, 1000, 100000}
+	var v float32
+	for i := 0; i < 240; i++ { // 4 s of falling
+		b.Step(1.0/60.0, nil, bounds)
+		v = b.Vel.Y
+	}
+	if v != maxFallPx {
+		t.Fatalf("terminal fall speed = %f, want %f", v, maxFallPx)
+	}
+	// The cap has to be reached by acceleration, not by a clamp that kills
+	// the first frames: after one 60 Hz frame gravity alone is well below it.
+	start := testBody(0)
+	start.Step(1.0/60.0, nil, bounds)
+	if start.Vel.Y <= 0 || start.Vel.Y >= maxFallPx {
+		t.Fatalf("first frame fall speed = %f, want 0 < v < %f", start.Vel.Y, maxFallPx)
+	}
+}

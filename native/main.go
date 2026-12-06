@@ -49,6 +49,7 @@ func main() {
 	exprFlag := flag.String("expr", "", "set expressions for testing, e.g. aa=1,blink=0.5")
 	walkPath := flag.String("walk", "", "VRMA locomotion clip played while walking")
 	physics := flag.Bool("physics", false, "enable desktop physics (gravity, walking, jumping)")
+	autopilot := flag.Bool("autopilot", true, "let the companion wander, perch and rest on her own (-physics only)")
 	windowSurfaces := flag.Bool("windows", false, "use desktop window top edges as platforms")
 	wsURL := flag.String("ws", "", "companion WebSocket URL, e.g. ws://127.0.0.1:8080/ws (empty = offline)")
 	wsToken := flag.String("token", "", "companion server token for -ws (sent as the token query parameter)")
@@ -192,6 +193,9 @@ func main() {
 	r.verbose = *verbose
 	if *physics {
 		r.enablePhysics()
+		if *autopilot {
+			r.autopilot = newAutopilot(uint32(time.Now().UnixNano()))
+		}
 	}
 	var coreBridge *bridge
 	if *wsURL != "" {

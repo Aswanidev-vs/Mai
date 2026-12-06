@@ -21,6 +21,7 @@ type interactionState struct {
 	dragging     bool
 	dragStarted  bool
 	startCursor  point
+	lastCursor   point
 	startWindow  rect
 	headPatTimer float32
 	headPats     int
@@ -128,6 +129,10 @@ func (r *renderer) handleInput(dt float32) {
 		if in.space && !r.spaceHeld {
 			r.body.Jump()
 		}
+		if r.autopilot != nil && (in.left || in.right || in.space) {
+			// The user has the controls; let her be for a moment.
+			r.autopilot.suspend(3)
+		}
 		r.spaceHeld = in.space
 	}
 }
@@ -135,6 +140,7 @@ func (r *renderer) handleInput(dt float32) {
 func (r *renderer) startDrag() {
 	r.interact.dragging = true
 	r.interact.startCursor, _ = cursorPos()
+	r.interact.lastCursor = r.interact.startCursor
 	r.interact.startWindow = r.window.windowRect()
 	r.window.setCapture(true)
 }
@@ -147,6 +153,11 @@ func (r *renderer) moveDrag() {
 	dx := cur.X - r.interact.startCursor.X
 	dy := cur.Y - r.interact.startCursor.Y
 	r.window.moveTo(r.interact.startWindow.Left+dx, r.interact.startWindow.Top+dy)
+	// Per-event delta drives her carried reactions (surprise, dizzy wobble).
+	if r.companion != nil {
+		r.companion.onCarried(float32(cur.X-r.interact.lastCursor.X), float32(cur.Y-r.interact.lastCursor.Y))
+	}
+	r.interact.lastCursor = cur
 }
 
 func (r *renderer) endDrag() {

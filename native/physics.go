@@ -50,13 +50,16 @@ type Body struct {
 	LandedAt float32 // seconds since the last landing (for the land reaction)
 }
 
-// Physics tuning (pixels, seconds).
+// Physics tuning (pixels, seconds). Gravity and the terminal fall speed are
+// sized for a 720 px companion: a jump clears ~120 px and lasts ~0.8 s, and a
+// long fall tops out well below the old 1400 px/s so it reads as a character
+// falling rather than a dropped sprite.
 const (
-	gravityPx      = 2200.0
+	gravityPx      = 1500.0
 	walkSpeedPx    = 90.0
 	runSpeedPx     = 220.0
-	jumpSpeedPx    = 640.0
-	maxFallPx      = 1400.0
+	jumpSpeedPx    = 600.0
+	maxFallPx      = 900.0
 	maxStepSeconds = 1.0 / 30.0
 )
 

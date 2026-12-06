@@ -198,6 +198,13 @@ type companionState struct {
 	actionUntil         float32
 	actionName          string
 
+	// Being carried: the pointer's motion drives a dizzy wobble and an
+	// expression that fades back to normal after she is put down.
+	carried     bool
+	swing       float32 // smoothed pointer speed while carried, 0..1
+	dizzy       float32 // 0..1, decays after the drop
+	wobblePhase float32
+
 	// diagnostics
 	lastEvent string
 	logEvents bool
@@ -239,6 +246,18 @@ func (c *companionState) update(dt float32) {
 	}
 	c.emo.update(dt, c.speaking)
 	c.viseme, c.mouthOpen = c.lip.update(dt)
+
+	// Carry wobble: swings while held, then settles after the drop.
+	if c.carried {
+		c.wobblePhase += dt * (5 + 12*c.swing)
+	} else {
+		c.dizzy *= float32(math.Exp(-2.5 * float64(dt)))
+		c.swing *= float32(math.Exp(-4 * float64(dt)))
+		c.wobblePhase += dt * 3
+		if c.dizzy < 0.01 {
+			c.dizzy = 0
+		}
+	}
 	if c.logEvents && c.viseme != c.lastVisemeLog {
 		shape := c.viseme
 		if shape == "" {
@@ -518,6 +537,39 @@ func (c *companionState) PlayAction(action string, duration float32) {
 	c.actionName = action
 }
 
+// onCarried feeds one pointer delta while she is carried. She is surprised
+// when picked up, gets dizzy from fast swings (more from sideways motion than
+// from a slow lift), and the wobble fades after she is set down.
+func (c *companionState) onCarried(dx, dy float32) {
+	if !c.carried {
+		c.carried = true
+		c.emo.set("surprised", 0.7)
+	}
+	speed := float32(math.Hypot(float64(dx), float64(dy)))
+	if speed < 2 {
+		return
+	}
+	c.swing = min32(1, 0.7*c.swing+0.3*speed/18)
+	// A lift is startling; a hard swing is what makes her dizzy.
+	if dy < -5 {
+		c.emo.set("surprised", 0.85)
+		c.dizzy = max32(c.dizzy, min32(1, speed/22))
+	} else if speed > 10 {
+		c.emo.set("surprised", 0.55)
+		c.dizzy = max32(c.dizzy, min32(1, speed/14))
+	}
+}
+
+// onDropped ends the carried state; the wobble decays in update.
+func (c *companionState) onDropped() {
+	if !c.carried {
+		return
+	}
+	c.carried = false
+	c.swing = 0
+	c.emo.set("relaxed", 0.5)
+}
+
 // react applies a local reaction to an interaction with the character. The
 // event is also forwarded to the core so the AI can acknowledge being petted.
 func (c *companionState) react(kind string) {
@@ -533,6 +585,7 @@ func (c *companionState) react(kind string) {
 	case "drag_started":
 		c.emo.set("surprised", 0.45)
 	case "drag_released":
+		c.onDropped()
 		c.emo.set("relaxed", 0.4)
 	}
 }
@@ -583,6 +636,12 @@ func (c *companionState) apply(d *characterData) {
 
 	// Head pose: status beat + the current reaction.
 	offset := c.poseNow
+	if c.dizzy > 0.02 {
+		// Dizzy wobble: a decaying roll/yaw circle layered over the pose.
+		amp := 0.10 * c.dizzy
+		offset.Roll += float32(math.Sin(float64(c.wobblePhase))) * amp
+		offset.Yaw += float32(math.Cos(float64(c.wobblePhase*0.7))) * amp * 0.6
+	}
 	if c.reactionTime > 0 && c.reactionDuration > 0 {
 		u := 1 - c.reactionTime/c.reactionDuration // 0..1
 		env := float32(math.Sin(float64(u * math.Pi)))

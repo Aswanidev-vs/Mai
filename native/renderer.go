@@ -119,6 +119,7 @@ type renderer struct {
 
 	// Desktop physics (Phase 6).
 	body      *Body
+	autopilot *autopilot
 	spaceHeld bool
 	tracker   *windowTracker
 	idleClip  *animationClip
@@ -454,8 +455,7 @@ func (r *renderer) createSwapchain() error {
 // stepPhysics advances the body and places the window at its anchor. While
 // the pointer is dragging her, the drag owns the window position (the anchor
 // is synced from the window in handleInput), so it is not overwritten here.
-func (r *renderer) stepPhysics(dt float32) {
-	surf := r.desktopSurfaces()
+func (r *renderer) stepPhysics(dt float32, surf []Surface) {
 	r.body.Step(dt, surf, desktopBounds())
 	if !r.interact.dragging {
 		tl := r.body.WindowTopLeft()
@@ -495,7 +495,15 @@ func (r *renderer) draw(angle float32) error {
 	if r.body != nil && r.window != nil {
 		// Physics runs on the window position; platforms come from tracked
 		// desktop windows when enabled, plus the screen floor.
-		r.stepPhysics(dt)
+		surf := r.desktopSurfaces()
+		if r.autopilot != nil {
+			suspended := r.interact.dragging
+			if r.companion != nil && r.companion.speaking {
+				suspended = true
+			}
+			r.autopilot.Update(dt, r.body, surf, desktopBounds(), suspended)
+		}
+		r.stepPhysics(dt, surf)
 	}
 	if r.window != nil && r.window.minimized() {
 		// No drawable surface while iconic; skip before touching the swapchain.

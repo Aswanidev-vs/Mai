@@ -355,6 +355,35 @@ A pure Go simulation independent of rendering, stepped at a fixed 60 Hz:
 - When a supporting window disappears/minimizes, the surface vanishes and the
   character falls.
 
+Tuning (implemented): gravity 1500 px/s^2, jump 600 px/s, terminal fall speed
+900 px/s, so a jump clears ~120 px in ~0.8 s and a long fall accelerates
+instead of reading as a dropped sprite. While the pointer carries her, the
+body anchor follows the window, so she is dropped where the user lets go.
+
+### Autonomous behavior
+
+`behavior.go` is a deterministic state machine (`idle -> walk -> rest`) that
+drives the same body the user does:
+
+- idle: glances around for a moment, then chooses a destination;
+- walk: walks toward a random x on the desktop, or (about half the time) under
+  a reachable window top - a ledge 20..105 px above her feet - and jumps onto
+  it. Landing on a window top is the existing surface collision, so she then
+  rides the window if it moves;
+- rest: stands still for 3-6 s; physics sits her down after 2.5 s, which plays
+  the sit state.
+
+User input (arrow keys, space, dragging) or speaking suspends the autopilot
+for a few seconds, so she never fights the user. It is enabled with
+`-autopilot` (default) when `-physics` is on.
+
+### Carried reactions
+
+Pointer deltas while dragging feed `companionState.onCarried`: she opens with
+a surprised expression, a fast swing raises a dizzy value that wobbles the
+head (roll/yaw circle), and a lift is more startling than a sideways swing.
+After the drop the expression turns relaxed and the wobble decays over ~1.5 s.
+
 The renderer reads an immutable snapshot of the physics state each frame
 (atomic pointer or channel), so physics and rendering never share mutable
 state.
