@@ -90,6 +90,22 @@ type expressionDef struct {
 	Binds []expressionBind
 }
 
+// springJointDef and springBoneDef are the adapter's spring-bone input.
+type springJointDef struct {
+	Node         int
+	Stiffness    float32
+	GravityPower float32
+	DragForce    float32
+	HitRadius    float32
+	GravityDir   [3]float32
+}
+
+type springBoneDef struct {
+	Name           string
+	Joints         []springJointDef
+	ColliderGroups []int
+}
+
 // nodeTRS is one node's local transform.
 type nodeTRS struct {
 	Translation [3]float32
@@ -128,6 +144,10 @@ type characterData struct {
 	// Expressions (morph target blends keyed by VRM expression name).
 	Expressions map[string]expressionDef
 	ExprWeights map[string]float32
+
+	// Spring bones (hair physics).
+	SpringChains    []springChain
+	SpringColliders [][]springCollider
 }
 
 // hitboxDef is a capsule definition tied to two humanoid bones, so the

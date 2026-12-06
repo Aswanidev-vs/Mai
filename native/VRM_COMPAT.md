@@ -56,7 +56,7 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | `KHR_texture_transform` | no | |
 | `KHR_materials_unlit` | no | treated as lit |
 | Texture mipmaps / anisotropy | no | single mip level |
-| Spring bones | no | parsed; simulation pending |
+| Spring bones | yes | Verlet tail simulation with sphere/capsule colliders |
 | VRMA animation | yes | idle clip playback (LINEAR keyframes) |
 | Expressions / blink | yes | CPU morph blend, procedural blink |
 | Look-at / gaze | no | |

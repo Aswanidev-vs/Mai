@@ -225,6 +225,30 @@ func loadCharacter(path string) (*characterData, error) {
 	}
 	data.HitboxDefs = buildHitboxes(doc, height)
 	data.updateHitboxes()
+
+	// Spring bones: colliders and chains are attached to the rest skeleton.
+	var springBones []springBoneDef
+	for _, sb := range doc.SpringBones {
+		def := springBoneDef{Name: sb.Name, ColliderGroups: sb.ColliderGroup}
+		for _, j := range sb.Joints {
+			def.Joints = append(def.Joints, springJointDef{
+				Node: j.Node, Stiffness: j.Stiffness, GravityPower: j.GravityPower,
+				DragForce: j.DragForce, HitRadius: j.HitRadius, GravityDir: j.GravityDir,
+			})
+		}
+		if len(def.Joints) > 0 {
+			springBones = append(springBones, def)
+		}
+	}
+	var colliderGroups [][]springCollider
+	for _, g := range doc.SpringColliderGroups {
+		var cols []springCollider
+		for _, c := range g.Colliders {
+			cols = append(cols, springCollider{Node: c.Node, Radius: c.Radius, Offset: c.Offset, Tail: c.Tail})
+		}
+		colliderGroups = append(colliderGroups, cols)
+	}
+	data.initSprings(springBones, colliderGroups)
 	if doc.VRM != nil {
 		if head, ok := doc.VRM.HumanoidBones["head"]; ok {
 			// Palette index of the head joint, for procedural head reactions.

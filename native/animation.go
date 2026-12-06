@@ -139,6 +139,12 @@ func (r *renderer) poseCharacter(dt float32) {
 		}
 	}
 	d.updateJointMatrices()
+	if len(d.SpringChains) > 0 {
+		// Springs react to the posed skeleton, then the palette is rebuilt
+		// from the final local rotations.
+		d.updateSprings(dt)
+		d.updateJointMatrices()
+	}
 
 	// Expressions: a short blink window every few seconds, then blend the
 	// morph targets. Lip sync and emotion feed the same expression state.
