@@ -1,0 +1,176 @@
+//go:build windows
+
+// Render pass construction and the offscreen render+readback target.
+//
+// The offscreen path is the ground truth for automated verification: it runs
+// the same pipeline and drawing as the window path, then copies the color
+// image into host memory and writes a PNG. Window presentation problems can
+// then be debugged separately from rendering problems.
+package main
+
+import (
+	"fmt"
+	"image"
+	"image/png"
+	"os"
+	"runtime"
+	"unsafe"
+
+	vk "github.com/user/mai/native/third_party/vk"
+	vulkan "github.com/user/mai/native/third_party/vulkan"
+)
+
+// createRenderPass builds a single-subpass color+depth render pass. finalLayout
+// is PRESENT_SRC_KHR for a swapchain target and TRANSFER_SRC_OPTIMAL for an
+// offscreen image that will be read back.
+func (r *renderer) createRenderPass(colorFormat, depthFormat vk.Format, finalLayout vk.ImageLayout) (vk.RenderPass, error) {
+	attachments := []vulkan.VkAttachmentDescription{
+		{
+			Format:         vulkan.VkFormat(colorFormat),
+			Samples:        vulkan.VkSampleCountFlagBits(vk.SampleCount1),
+			LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpClear),
+			StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpStore),
+			StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
+			StencilStoreOp: vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
+			InitialLayout:  vulkan.VkImageLayout(vk.LayoutUndefined),
+			FinalLayout:    vulkan.VkImageLayout(finalLayout),
+		},
+		{
+			Format:         vulkan.VkFormat(depthFormat),
+			Samples:        vulkan.VkSampleCountFlagBits(vk.SampleCount1),
+			LoadOp:         vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpClear),
+			StoreOp:        vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
+			StencilLoadOp:  vulkan.VkAttachmentLoadOp(vk.AttachmentLoadOpDontCare),
+			StencilStoreOp: vulkan.VkAttachmentStoreOp(vk.AttachmentStoreOpDontCare),
+			InitialLayout:  vulkan.VkImageLayout(vk.LayoutUndefined),
+			FinalLayout:    vulkan.VkImageLayout(vk.LayoutDepthStencilAttachmentOptimal),
+		},
+	}
+	colorRef := vulkan.VkAttachmentReference{Attachment: 0, Layout: vulkan.VkImageLayout(vk.LayoutColorAttachmentOptimal)}
+	depthRef := vulkan.VkAttachmentReference{Attachment: 1, Layout: vulkan.VkImageLayout(vk.LayoutDepthStencilAttachmentOptimal)}
+	subpass := vulkan.VkSubpassDescription{
+		PipelineBindPoint:       vulkan.VkPipelineBindPoint(vk.BindPointGraphics),
+		ColorAttachmentCount:    1,
+		PColorAttachments:       unsafe.Pointer(&colorRef),
+		PDepthStencilAttachment: unsafe.Pointer(&depthRef),
+	}
+	dependency := vulkan.VkSubpassDependency{
+		SrcSubpass:    vk.SubpassExternal,
+		DstSubpass:    0,
+		SrcStageMask:  vk.StageColorAttachmentOutput | vk.StageEarlyFragmentTests,
+		DstStageMask:  vk.StageColorAttachmentOutput | vk.StageEarlyFragmentTests,
+		DstAccessMask: vk.AccessColorAttachmentWrite | vk.AccessDepthStencilAttachmentWrite,
+	}
+	ci := vulkan.VkRenderPassCreateInfo{
+		SType:           vulkan.VkStructureType(38), // VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+		AttachmentCount: uint32(len(attachments)),
+		PAttachments:    unsafe.Pointer(&attachments[0]),
+		SubpassCount:    1,
+		PSubpasses:      unsafe.Pointer(&subpass),
+		DependencyCount: 1,
+		PDependencies:   unsafe.Pointer(&dependency),
+	}
+	var rp vulkan.VkRenderPass
+	res := vk.Result(vulkan.VkCreateRenderPass(vulkan.VkDevice(r.device), unsafe.Pointer(&ci), nil, unsafe.Pointer(&rp)))
+	runtime.KeepAlive(attachments)
+	runtime.KeepAlive(&colorRef)
+	runtime.KeepAlive(&depthRef)
+	runtime.KeepAlive(&subpass)
+	runtime.KeepAlive(&dependency)
+	runtime.KeepAlive(&ci)
+	if res != vk.Success {
+		return 0, fmt.Errorf("vkCreateRenderPass: %s", res)
+	}
+	return vk.RenderPass(rp), nil
+}
+
+// initOffscreen creates the color/depth attachments and the host-visible
+// readback buffer for -offscreen mode.
+func (r *renderer) initOffscreen(width, height uint32) error {
+	r.extent = vk.Extent2D{Width: width, Height: height}
+	r.offscreen = true
+
+	var err error
+	r.color, err = r.device.CreateImage2D(r.pd, r.format, r.extent, vk.ImageUsageColorAttachment|vk.ImageUsageTransferSrc)
+	if err != nil {
+		return err
+	}
+	if r.colorView, err = r.device.CreateImageView(r.color.Image, r.format, vk.AspectColor); err != nil {
+		return err
+	}
+	if r.depth, err = r.device.CreateImage2D(r.pd, vk.FormatD32Sfloat, r.extent, vk.ImageUsageDepthStencilAttachment); err != nil {
+		return err
+	}
+	if r.depthView, err = r.device.CreateImageView(r.depth.Image, vk.FormatD32Sfloat, vk.AspectDepth); err != nil {
+		return err
+	}
+	fb, err := r.device.CreateFramebuffer(r.renderPass, []vk.ImageView{r.colorView, r.depthView}, r.extent)
+	if err != nil {
+		return err
+	}
+	r.framebuffers = append(r.framebuffers, fb)
+	r.readback, err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+		Size:       vk.DeviceSize(width) * vk.DeviceSize(height) * 4,
+		Usage:      vk.BufferUsageTransferDst,
+		Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent,
+		Map:        true,
+	})
+	return err
+}
+
+// readbackColor copies the rendered color image (already in
+// TRANSFER_SRC_OPTIMAL after the render pass) into host memory and writes it as
+// a PNG.
+func (r *renderer) readbackColor(path string) error {
+	cmd := r.cmds[0]
+	if err := cmd.Reset(); err != nil {
+		return err
+	}
+	if err := cmd.Begin(vk.CommandBufferOneTimeSubmit); err != nil {
+		return err
+	}
+	region := vulkan.VkBufferImageCopy{
+		ImageSubresource: vulkan.VkImageSubresourceLayers{
+			AspectMask:     vulkan.VkImageAspectFlags(vk.AspectColor),
+			MipLevel:       0,
+			BaseArrayLayer: 0,
+			LayerCount:     1,
+		},
+		ImageExtent: vulkan.VkExtent3D{Width: r.extent.Width, Height: r.extent.Height, Depth: 1},
+	}
+	vulkan.VkCmdCopyImageToBuffer(
+		vulkan.VkCommandBuffer(cmd),
+		vulkan.VkImage(r.color.Image),
+		vulkan.VkImageLayout(vk.LayoutTransferSrcOptimal),
+		vulkan.VkBuffer(r.readback.Buffer),
+		1,
+		unsafe.Pointer(&region),
+	)
+	runtime.KeepAlive(&region)
+	if err := cmd.End(); err != nil {
+		return err
+	}
+	if err := r.queue.Submit(vk.SubmitConfig{Command: cmd}); err != nil {
+		return err
+	}
+	if err := r.queue.WaitIdle(); err != nil {
+		return err
+	}
+
+	w, h := int(r.extent.Width), int(r.extent.Height)
+	// Swapchain-style format is BGRA in memory; convert to RGBA for PNG.
+	raw := unsafe.Slice((*byte)(r.readback.Mapped), w*h*4)
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < w*h; i++ {
+		img.Pix[i*4+0] = raw[i*4+2]
+		img.Pix[i*4+1] = raw[i*4+1]
+		img.Pix[i*4+2] = raw[i*4+0]
+		img.Pix[i*4+3] = 255
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}

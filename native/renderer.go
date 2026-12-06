@@ -1,0 +1,620 @@
+//go:build windows
+
+// Vulkan renderer for the native companion prototype: swapchain, depth buffer,
+// graphics pipeline, per-frame uniform buffer and a spinning indexed cube.
+// GPU resources are owned by renderer and only touched from the render
+// goroutine (main locks the OS thread).
+package main
+
+import (
+	_ "embed"
+	"fmt"
+	"math"
+	"os"
+	"unsafe"
+
+	vk "github.com/user/mai/native/third_party/vk"
+)
+
+//go:embed shaders/cube_vs.spv
+var cubeVertSPV []byte
+
+//go:embed shaders/cube_fs.spv
+var cubeFragSPV []byte
+
+const framesInFlight = 2
+
+type vertex struct {
+	Pos   [3]float32
+	Color [3]float32
+}
+
+type renderer struct {
+	window   *nativeWindow
+	validate bool
+
+	instance vk.Instance
+	surface  vk.SurfaceKHR
+	pd       vk.PhysicalDevice
+	device   vk.Device
+	queue    vk.Queue
+	family   uint32
+	gpuName  string
+
+	format     vk.Format
+	colorSpace uint32
+	present    vk.PresentMode
+	renderPass vk.RenderPass
+
+	setLayout      vk.DescriptorSetLayout
+	pipelineLayout vk.PipelineLayout
+	descPool       vk.DescriptorPool
+	pipeline       vk.Pipeline
+	vertModule     vk.ShaderModule
+	fragModule     vk.ShaderModule
+
+	swapchain      vk.SwapchainKHR
+	extent         vk.Extent2D
+	views          []vk.ImageView
+	depth          vk.AllocImage
+	depthView      vk.ImageView
+	framebuffers   []vk.Framebuffer
+	renderFinished []vk.Semaphore
+
+	// Offscreen target state (see offscreen.go).
+	offscreen       bool
+	offscreenWidth  uint32
+	offscreenHeight uint32
+	capturePath     string
+	color           vk.AllocImage
+	colorView       vk.ImageView
+	readback        vk.AllocBuffer
+
+	pool           vk.CommandPool
+	cmds           []vk.CommandBuffer
+	imageAvailable []vk.Semaphore
+	inFlight       []vk.Fence
+	vertexBuffer   vk.AllocBuffer
+	indexBuffer    vk.AllocBuffer
+	indexCount     uint32
+	ubos           []vk.AllocBuffer
+	dsets          []vk.DescriptorSet
+	frame          int
+	verbose        bool
+	gpuIndex       int
+	messenger      vk.DebugMessenger
+	hasMessenger   bool
+}
+
+func newRenderer(w *nativeWindow, validate bool, gpuIndex int, offscreen bool, width, height uint32, capturePath string) (*renderer, error) {
+	r := &renderer{
+		window: w, validate: validate, gpuIndex: gpuIndex,
+		offscreen: offscreen, offscreenWidth: width, offscreenHeight: height, capturePath: capturePath,
+	}
+	if err := r.init(); err != nil {
+		r.destroy()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *renderer) init() error {
+	if err := vk.Load(); err != nil {
+		return err
+	}
+	exts := []string{"VK_KHR_surface", "VK_KHR_win32_surface"}
+	if r.offscreen {
+		exts = nil
+	}
+	var layers []string
+	if r.validate {
+		exts = append(exts, vk.ExtDebugUtils)
+		layers = []string{vk.ValidationLayer}
+	}
+	inst, err := vk.CreateInstance(vk.InstanceConfig{
+		ApplicationName: "Mai Native Companion",
+		EngineName:      "Mai Native",
+		Extensions:      exts,
+		Layers:          layers,
+	})
+	if err != nil {
+		return err
+	}
+	r.instance = inst
+	if r.validate {
+		if messenger, merr := inst.CreateDebugMessenger(); merr == nil {
+			r.messenger, r.hasMessenger = messenger, true
+		} else {
+			fmt.Fprintf(os.Stderr, "validation messenger unavailable: %v\n", merr)
+		}
+	}
+
+	if !r.offscreen {
+		surf, serr := createWin32SurfaceHandle(uintptr(r.instance), r.window.HWnd)
+		if serr != nil {
+			return serr
+		}
+		r.surface = vk.SurfaceKHR(surf)
+	}
+
+	devices, err := r.instance.EnumeratePhysicalDevices()
+	if err != nil || len(devices) == 0 {
+		return fmt.Errorf("no Vulkan devices: %v", err)
+	}
+	// Prefer a discrete GPU that can both render and present to this surface.
+	for i, pd := range devices {
+		info := pd.Info()
+		fam, ferr := pd.GraphicsFamily()
+		if ferr != nil {
+			continue
+		}
+		if r.surface != 0 && !pd.SurfaceSupport(fam, r.surface) {
+			continue
+		}
+		if r.gpuIndex >= 0 {
+			if i == r.gpuIndex {
+				r.pd, r.family, r.gpuName = pd, fam, info.Name
+				break
+			}
+			continue
+		}
+		if r.pd == 0 || info.Type == vk.DeviceTypeDiscreteGPU {
+			r.pd, r.family, r.gpuName = pd, fam, info.Name
+			if info.Type == vk.DeviceTypeDiscreteGPU {
+				break
+			}
+		}
+	}
+	if r.pd == 0 {
+		return fmt.Errorf("no Vulkan device with graphics + presentation support")
+	}
+
+	deviceExts := []string{}
+	if !r.offscreen {
+		deviceExts = append(deviceExts, "VK_KHR_swapchain")
+	}
+	dev, queue, err := r.pd.CreateDevice(vk.DeviceConfig{GraphicsFamily: r.family, Extensions: deviceExts})
+	if err != nil {
+		return err
+	}
+	r.device, r.queue = dev, queue
+
+	r.format = vk.FormatB8G8R8A8Unorm
+	finalLayout := vk.LayoutTransferSrcOptimal
+	if !r.offscreen {
+		r.format, r.colorSpace = chooseFormat(r.pd, r.surface)
+		r.present = choosePresentMode(r.pd, r.surface)
+		finalLayout = vk.LayoutPresentSrcKHR
+	}
+
+	rp, err := r.createRenderPass(r.format, vk.FormatD32Sfloat, finalLayout)
+	if err != nil {
+		return err
+	}
+	r.renderPass = rp
+
+	pool, err := r.device.CreateCommandPool(r.family)
+	if err != nil {
+		return err
+	}
+	r.pool = pool
+	if r.cmds, err = r.device.AllocateCommandBuffers(r.pool, framesInFlight); err != nil {
+		return err
+	}
+
+	verts, indices := cubeGeometry()
+	if r.vertexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(verts), vk.BufferUsageVertexBuffer); err != nil {
+		return err
+	}
+	if r.indexBuffer, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(indices), vk.BufferUsageIndexBuffer); err != nil {
+		return err
+	}
+	r.indexCount = uint32(len(indices))
+
+	if r.setLayout, err = r.device.CreateDescriptorSetLayout([]vk.DescriptorBinding{
+		{Binding: 0, Type: vk.DescriptorUniformBuffer, Count: 1, Stages: vk.ShaderStageVertex},
+	}); err != nil {
+		return err
+	}
+	if r.pipelineLayout, err = r.device.CreatePipelineLayout([]vk.DescriptorSetLayout{r.setLayout}, 0, 0); err != nil {
+		return err
+	}
+	if r.descPool, err = r.device.CreateDescriptorPool(framesInFlight, map[vk.DescriptorType]uint32{
+		vk.DescriptorUniformBuffer: framesInFlight,
+	}); err != nil {
+		return err
+	}
+
+	uboSize := vk.DeviceSize(unsafe.Sizeof(mat4{}))
+	r.ubos = make([]vk.AllocBuffer, framesInFlight)
+	r.dsets = make([]vk.DescriptorSet, framesInFlight)
+	for i := 0; i < framesInFlight; i++ {
+		r.ubos[i], err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+			Size: uboSize, Usage: vk.BufferUsageUniformBuffer,
+			Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent, Map: true,
+		})
+		if err != nil {
+			return err
+		}
+		if r.dsets[i], err = r.device.AllocateDescriptorSet(r.descPool, r.setLayout); err != nil {
+			return err
+		}
+		r.device.UpdateBufferDescriptor(r.dsets[i], 0, vk.DescriptorUniformBuffer, r.ubos[i].Buffer, 0, uboSize)
+	}
+
+	if r.vertModule, err = r.device.CreateShaderModule(cubeVertSPV); err != nil {
+		return err
+	}
+	if r.fragModule, err = r.device.CreateShaderModule(cubeFragSPV); err != nil {
+		return err
+	}
+	pipelineCfg := vk.GraphicsPipelineConfig{
+		Layout: r.pipelineLayout, RenderPass: r.renderPass,
+		VertexShader: r.vertModule, FragShader: r.fragModule,
+		Bindings: []vk.VertexInputBinding{{Binding: 0, Stride: uint32(unsafe.Sizeof(vertex{})), InputRate: vk.VertexInputRateVertex}},
+		Attributes: []vk.VertexInputAttribute{
+			{Location: 0, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 0},
+			{Location: 1, Binding: 0, Format: vk.FormatR32G32B32Sfloat, Offset: 12},
+		},
+		Topology: vk.TopologyTriangleList, PolygonMode: vk.PolygonFill, CullMode: vk.CullNone,
+		FrontFace: vk.FrontFaceCounterClockwise, DepthTest: true, DepthWrite: true,
+	}
+	pipelineCfg.VertexShader, pipelineCfg.FragShader = r.vertModule, r.fragModule
+	if r.pipeline, err = r.device.CreateGraphicsPipeline(pipelineCfg); err != nil {
+		return err
+	}
+
+	if r.offscreen {
+		return r.initOffscreen(r.offscreenWidth, r.offscreenHeight)
+	}
+	if err := r.createSwapchain(); err != nil {
+		return err
+	}
+	for i := 0; i < framesInFlight; i++ {
+		if r.imageAvailable[i], err = r.device.CreateSemaphore(); err != nil {
+			return err
+		}
+		if r.inFlight[i], err = r.device.CreateFence(true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *renderer) createSwapchain() error {
+	caps, err := r.pd.SurfaceCapabilities(r.surface)
+	if err != nil {
+		return err
+	}
+	extent := caps.CurrentExtent
+	if extent.Width == math.MaxUint32 {
+		extent = vk.Extent2D{
+			Width:  clampU32(uint32(r.window.Width), caps.MinImageExtent.Width, caps.MaxImageExtent.Width),
+			Height: clampU32(uint32(r.window.Height), caps.MinImageExtent.Height, caps.MaxImageExtent.Height),
+		}
+	}
+	minCount := caps.MinImageCount + 1
+	if caps.MaxImageCount > 0 && minCount > caps.MaxImageCount {
+		minCount = caps.MaxImageCount
+	}
+	sc, err := r.device.CreateSwapchain(vk.SwapchainConfig{
+		Surface: r.surface, MinImageCount: minCount, Format: r.format, ColorSpace: r.colorSpace,
+		Extent: extent, PresentMode: r.present, PreTransform: caps.CurrentTransform,
+	})
+	if err != nil {
+		return err
+	}
+	r.swapchain, r.extent = sc, extent
+
+	images, err := r.device.SwapchainImages(sc)
+	if err != nil {
+		return err
+	}
+	for _, img := range images {
+		view, verr := r.device.CreateImageView(img, r.format, vk.AspectColor)
+		if verr != nil {
+			return verr
+		}
+		r.views = append(r.views, view)
+	}
+	if r.depth, err = r.device.CreateImage2D(r.pd, vk.FormatD32Sfloat, extent, vk.ImageUsageDepthStencilAttachment); err != nil {
+		return err
+	}
+	if r.depthView, err = r.device.CreateImageView(r.depth.Image, vk.FormatD32Sfloat, vk.AspectDepth); err != nil {
+		return err
+	}
+	for _, view := range r.views {
+		fb, ferr := r.device.CreateFramebuffer(r.renderPass, []vk.ImageView{view, r.depthView}, extent)
+		if ferr != nil {
+			return ferr
+		}
+		r.framebuffers = append(r.framebuffers, fb)
+		sem, serr := r.device.CreateSemaphore()
+		if serr != nil {
+			return serr
+		}
+		r.renderFinished = append(r.renderFinished, sem)
+	}
+	r.imageAvailable = make([]vk.Semaphore, framesInFlight)
+	r.inFlight = make([]vk.Fence, framesInFlight)
+	return nil
+}
+
+func (r *renderer) draw(angle float32) error {
+	fi := r.frame % framesInFlight
+	if r.offscreen {
+		// Offscreen targets are single-shot: submit, wait, read back.
+		if err := r.recordAndSubmit(r.framebuffers[0], r.cmds[0], angle, 0, 0); err != nil {
+			return err
+		}
+		if err := r.queue.WaitIdle(); err != nil {
+			return err
+		}
+		r.frame++
+		return r.readbackColor(r.capturePath)
+	}
+	if err := r.device.WaitFence(r.inFlight[fi], math.MaxUint64); err != nil {
+		return err
+	}
+	imgIndex, res := r.device.AcquireNextImage(r.swapchain, r.imageAvailable[fi], math.MaxUint64)
+	if r.verbose && r.frame < 5 {
+		fmt.Printf("frame %d: acquire=%s image=%d\n", r.frame, res, imgIndex)
+	}
+	if res == vk.ErrorOutOfDateKHR {
+		return r.recreateSwapchain()
+	} else if !res.Ok() && res != vk.SuboptimalKHR {
+		return fmt.Errorf("acquire: %s", res)
+	}
+	if err := r.device.ResetFence(r.inFlight[fi]); err != nil {
+		return err
+	}
+
+	if err := r.recordAndSubmit(r.framebuffers[imgIndex], r.cmds[fi], angle, r.renderFinished[imgIndex], r.inFlight[fi]); err != nil {
+		return err
+	}
+	pres := r.queue.Present(r.swapchain, imgIndex, r.renderFinished[imgIndex])
+	if r.verbose && r.frame < 5 {
+		fmt.Printf("frame %d: present=%s\n", r.frame, pres)
+	}
+	if pres == vk.ErrorOutOfDateKHR || pres == vk.SuboptimalKHR {
+		return r.recreateSwapchain()
+	}
+	r.frame++
+	return nil
+}
+
+// recordAndSubmit records the cube draw into cmd targeting fb and submits it.
+// signal/fence may be zero (offscreen path, which waits idle afterwards).
+func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, angle float32, signal vk.Semaphore, fence vk.Fence) error {
+	fi := r.frame % framesInFlight
+	proj := perspective4(float32(math.Pi)/3, float32(r.extent.Width)/float32(r.extent.Height), 0.1, 100)
+	view := translation4(0, 0, -4)
+	model := mul4(rotationY4(angle), rotationX4(angle*0.5))
+	mvp := mul4(proj, mul4(view, model))
+	vk.CopyToMapped(r.ubos[fi].Mapped, asBytes(mvp[:]))
+
+	if err := cmd.Reset(); err != nil {
+		return err
+	}
+	if err := cmd.Begin(0); err != nil {
+		return err
+	}
+	area := vk.Rect2D{Extent: r.extent}
+	cmd.BeginRenderPass(r.renderPass, fb, area, []vk.ClearValue{
+		vk.ClearColor(0.09, 0.09, 0.13, 1.0), vk.ClearDepthStencil(1.0, 0),
+	})
+	cmd.SetViewport(vk.Viewport{Width: float32(r.extent.Width), Height: float32(r.extent.Height), MaxDepth: 1})
+	cmd.SetScissor(area)
+	cmd.BindPipeline(r.pipeline)
+	cmd.BindDescriptorSet(r.pipelineLayout, 0, r.dsets[fi])
+	cmd.BindVertexBuffer(r.vertexBuffer.Buffer, 0)
+	cmd.BindIndexBuffer(r.indexBuffer.Buffer, 0, vk.IndexTypeUint16)
+	cmd.DrawIndexed(r.indexCount, 1, 0, 0, 0)
+	cmd.EndRenderPass()
+	if err := cmd.End(); err != nil {
+		return err
+	}
+
+	cfg := vk.SubmitConfig{Command: cmd}
+	if signal != 0 || fence != 0 {
+		cfg.Wait = r.imageAvailable[fi]
+		cfg.WaitStage = vk.StageColorAttachmentOutput
+		cfg.Signal = signal
+		cfg.Fence = fence
+	}
+	return r.queue.Submit(cfg)
+}
+
+func (r *renderer) recreateSwapchain() error {
+	_ = r.device.WaitIdle()
+	for _, sem := range r.renderFinished {
+		r.device.DestroySemaphore(sem)
+	}
+	for _, fb := range r.framebuffers {
+		r.device.DestroyFramebuffer(fb)
+	}
+	r.device.DestroyImageView(r.depthView)
+	r.device.DestroyImage(r.depth)
+	for _, v := range r.views {
+		r.device.DestroyImageView(v)
+	}
+	r.device.DestroySwapchain(r.swapchain)
+	r.renderFinished, r.framebuffers, r.views = nil, nil, nil
+	return r.createSwapchain()
+}
+
+func (r *renderer) destroy() {
+	if r.device != 0 {
+		_ = r.device.WaitIdle()
+	}
+	for i := range r.inFlight {
+		if r.inFlight[i] != 0 {
+			r.device.DestroyFence(r.inFlight[i])
+		}
+		if i < len(r.imageAvailable) && r.imageAvailable[i] != 0 {
+			r.device.DestroySemaphore(r.imageAvailable[i])
+		}
+	}
+	for _, sem := range r.renderFinished {
+		r.device.DestroySemaphore(sem)
+	}
+	for _, fb := range r.framebuffers {
+		r.device.DestroyFramebuffer(fb)
+	}
+	if r.depthView != 0 {
+		r.device.DestroyImageView(r.depthView)
+	}
+	if r.depth.Image != 0 {
+		r.device.DestroyImage(r.depth)
+	}
+	for _, v := range r.views {
+		r.device.DestroyImageView(v)
+	}
+	if r.colorView != 0 {
+		r.device.DestroyImageView(r.colorView)
+	}
+	if r.color.Image != 0 {
+		r.device.DestroyImage(r.color)
+	}
+	if r.readback.Buffer != 0 {
+		r.device.DestroyBuffer(r.readback)
+	}
+	if r.swapchain != 0 {
+		r.device.DestroySwapchain(r.swapchain)
+	}
+	if r.pipeline != 0 {
+		r.device.DestroyPipeline(r.pipeline)
+	}
+	if r.vertModule != 0 {
+		r.device.DestroyShaderModule(r.vertModule)
+	}
+	if r.fragModule != 0 {
+		r.device.DestroyShaderModule(r.fragModule)
+	}
+	for _, u := range r.ubos {
+		if u.Buffer != 0 {
+			r.device.DestroyBuffer(u)
+		}
+	}
+	if r.descPool != 0 {
+		r.device.DestroyDescriptorPool(r.descPool)
+	}
+	if r.pipelineLayout != 0 {
+		r.device.DestroyPipelineLayout(r.pipelineLayout)
+	}
+	if r.setLayout != 0 {
+		r.device.DestroyDescriptorSetLayout(r.setLayout)
+	}
+	if r.vertexBuffer.Buffer != 0 {
+		r.device.DestroyBuffer(r.vertexBuffer)
+	}
+	if r.indexBuffer.Buffer != 0 {
+		r.device.DestroyBuffer(r.indexBuffer)
+	}
+	if r.pool != 0 {
+		r.device.DestroyCommandPool(r.pool)
+	}
+	if r.renderPass != 0 {
+		r.device.DestroyRenderPass(r.renderPass)
+	}
+	if r.device != 0 {
+		r.device.Destroy()
+	}
+	if r.surface != 0 {
+		r.instance.DestroySurface(r.surface)
+	}
+	if r.hasMessenger {
+		r.messenger.Destroy()
+	}
+	if r.instance != 0 {
+		r.instance.Destroy()
+	}
+}
+
+func chooseFormat(pd vk.PhysicalDevice, surf vk.SurfaceKHR) (vk.Format, uint32) {
+	formats, _ := pd.SurfaceFormats(surf)
+	for _, f := range formats {
+		if f.Format == vk.FormatB8G8R8A8Unorm && f.ColorSpace == vk.ColorSpaceSRGBNonlinear {
+			return f.Format, f.ColorSpace
+		}
+	}
+	if len(formats) > 0 {
+		return formats[0].Format, formats[0].ColorSpace
+	}
+	return vk.FormatB8G8R8A8Unorm, vk.ColorSpaceSRGBNonlinear
+}
+
+func choosePresentMode(pd vk.PhysicalDevice, surf vk.SurfaceKHR) vk.PresentMode {
+	modes, _ := pd.SurfacePresentModes(surf)
+	// FIFO is universally supported and blocks on the display; MAILBOX can
+	// drop frames when nothing consumes them.
+	for _, m := range modes {
+		if m == vk.PresentModeFIFO {
+			return m
+		}
+	}
+	return vk.PresentModeFIFO
+}
+
+func clampU32(v, lo, hi uint32) uint32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func asBytes[T any](s []T) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), len(s)*int(unsafe.Sizeof(s[0])))
+}
+
+// cubeGeometry returns 24 vertices (4 per face, distinct face colours) and 36
+// triangle indices.
+func cubeGeometry() ([]vertex, []uint16) {
+	type face struct {
+		normal [3]float32
+		color  [3]float32
+	}
+	faces := []face{
+		{[3]float32{1, 0, 0}, [3]float32{0.90, 0.28, 0.25}},
+		{[3]float32{-1, 0, 0}, [3]float32{0.20, 0.70, 0.75}},
+		{[3]float32{0, 1, 0}, [3]float32{0.35, 0.78, 0.35}},
+		{[3]float32{0, -1, 0}, [3]float32{0.75, 0.30, 0.75}},
+		{[3]float32{0, 0, 1}, [3]float32{0.30, 0.45, 0.90}},
+		{[3]float32{0, 0, -1}, [3]float32{0.85, 0.75, 0.25}},
+	}
+	var verts []vertex
+	var idx []uint16
+	for _, f := range faces {
+		n := f.normal
+		// Build two tangents orthogonal to the normal.
+		up := [3]float32{0, 1, 0}
+		if n[1] != 0 {
+			up = [3]float32{1, 0, 0}
+		}
+		t1 := cross(n, up)
+		t2 := cross(n, t1)
+		base := uint16(len(verts))
+		for _, s := range [][2]float32{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}} {
+			verts = append(verts, vertex{
+				Pos: [3]float32{
+					n[0] + t1[0]*s[0] + t2[0]*s[1],
+					n[1] + t1[1]*s[0] + t2[1]*s[1],
+					n[2] + t1[2]*s[0] + t2[2]*s[1],
+				},
+				Color: f.color,
+			})
+		}
+		idx = append(idx, base, base+1, base+2, base, base+2, base+3)
+	}
+	return verts, idx
+}
+
+func cross(a, b [3]float32) [3]float32 {
+	return [3]float32{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
+}

@@ -1,7 +1,7 @@
 # Mai - Offline AI Assistant Makefile
 # Requires: Go 1.25+, GCC (for CGo), Git
 
-.PHONY: help build run companion companion-open companion-virtual stop stop-overlay kill kill-overlay clean test vet fmt deps update-models
+.PHONY: help build run companion companion-open companion-virtual native native-test stop stop-overlay kill kill-overlay clean test vet fmt deps update-models
 
 # Default target
 help:
@@ -13,6 +13,8 @@ help:
 	@echo "  companion      - Build and run with companion Web UI (port 8080)"
 	@echo "  companion-open - Same as companion, opens browser on start"
 	@echo "  companion-virtual - Transparent desktop overlay showing the VRM on top of other apps"
+	@echo "  native         - Build and run the native Vulkan companion prototype"
+	@echo "  native-test    - Offscreen render of the native prototype (writes native/frame.png)"
 	@echo "  stop           - Stop the overlay and the companion server"
 	@echo "  stop-overlay   - Stop only the transparent overlay"
 	@echo "  clean          - Clean build artifacts"
@@ -83,6 +85,17 @@ companion-virtual: build
 	@echo "Starting the transparent overlay..."
 	./transparent.exe --url http://localhost:8080/virtual/
 	@echo "Press Ctrl+C to stop"
+
+# Build and run the native Vulkan companion prototype (Windows only).
+# Separate Go module: the Vulkan binding is vendored and patched for Windows.
+native:
+	cd native && go run .
+
+# Headless proof that the Vulkan pipeline works: renders one frame offscreen
+# and writes it to native/frame.png (no window, no display needed).
+native-test:
+	cd native && go run . -offscreen 640x480 -out frame.png
+	@echo "Wrote native/frame.png"
 
 # Stop only the overlay, leaving the companion server running.
 # Git Bash/MSYS: the doubled slashes are deliberate; MSYS turns //IM into /IM.

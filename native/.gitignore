@@ -1,0 +1,4 @@
+# Build outputs and test captures of the native prototype.
+native.exe
+frame.png
+*.ppm

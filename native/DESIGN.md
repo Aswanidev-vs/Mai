@@ -1,0 +1,406 @@
+# Native Companion Renderer - Technical Design
+
+Replacing Mai's WebView2/Three.js desktop character with a native Go + Vulkan
+renderer on Windows. This document covers the audit of the existing system,
+the binding and presentation decisions, and the design for each subsystem the
+request lists. It is paired with the Phase 1 prototype in this directory
+(`main.go`, `renderer.go`, `offscreen.go`, `win32_windows.go`,
+`third_party/`).
+
+Status legend: **verified** (run on this machine), **prototype** (code exists
+and works in the prototype), **planned** (design only, not implemented yet).
+
+---
+
+## 0. Existing system audit
+
+Full inventory was produced from the repository at `E:\Mai`.
+
+### The current overlay
+
+- `transparent/main.go` (1141 lines, `package main`) hosts **WebView2** in a
+  layered Win32 popup: `WS_POPUP | WS_VISIBLE`, extended
+  `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`, plus
+  `WS_EX_TRANSPARENT` only when click-through is enabled.
+- Transparency is a WebView2 hack: it calls
+  `ICoreWebView2Controller2::put_DefaultBackgroundColor` through a hand-built
+  vtable to make the composition surface transparent, on top of a layered
+  window with `LWA_ALPHA`.
+- `make companion-virtual` builds `transparent.exe` and starts
+  `mai.exe --companion` (server on port 8080) first.
+- Go controls the window only (drag, walk, perch, click-through, quit) over a
+  JSON bridge (`window.hostCall` / `window.virtual.onHostEvent`).
+- The avatar itself is `transparent/web/js/virtual.js` (1921 lines) using
+  Three.js `0.185.1` + `@pixiv/three-vrm 3.5.5` +
+  `@pixiv/three-vrm-animation 3.3.3`.
+
+### What the WebView2 renderer already does
+
+- Loads `/assets/mai.vrm` (VRM 1.0, 174 nodes, 3 meshes, 55 humanoid bones,
+  14 preset expressions, 8 materials, 13 textures, 110 spring joints,
+  28 colliders) plus `idle_loop.vrma` and five directional walk clips.
+- Expression blending (`EMOTION_MAP`), blink state machine, status poses,
+  viseme-based lip sync bound to `AudioPlayer.getVisemeState()`, spring bones,
+  VRMA animation layers (`AnimationLayer`), a procedural walk rig
+  (`ProceduralRig`), gaze/look-at.
+- Receives semantic events over the companion WebSocket: `chat.response`,
+  `tts.chunk` (binary PCM), `emotion.detected`, `emotion.mai`,
+  `status.changed`, `companion.phase`, `companion.prosody`,
+  `companion.presence`, `companion.action`, `companion.dance`,
+  `companion.automation`.
+
+### Communication surfaces to preserve
+
+| Direction | Channel | Payloads |
+|---|---|---|
+| Go -> renderer | WebSocket (companion hub) | phase, emotion, prosody, TTS PCM, actions, dance, automation |
+| Renderer -> Go | WebView2 IPC | moveBy, beginDrag, endDrag, perch, foreground rect, click-through, walk, quit |
+| Go server | HTTP | `/assets/*` (VRM/VRMA), `/vrpack/*`, `/vrma/*`, `/ws`, `/api/*` |
+
+The native renderer replaces only the WebView2 host and the Three.js
+renderer. The Go AI/ASR/TTS core, the event bus, the hub, presence and the
+protocol types stay.
+
+### What must be migrated
+
+1. Window host: layered WebView2 window -> native Vulkan window.
+2. Rendering: Three.js/WebGL -> Vulkan pipeline.
+3. VRM loading/animation/expressions/spring bones -> Go implementation.
+4. Interaction: HTML pointer events -> native per-pixel hit testing and
+   Win32 mouse capture.
+5. Window tracking: `perchOnForeground` / `getForegroundRect` -> native
+   `EnumWindows` / `SetWinEventHook` tracking.
+
+### What can be reused
+
+- `internal/events` bus and `pkg/interfaces` contracts.
+- `internal/server` hub, protocol types (`protocol.go`), binary TTS frame
+  format, presence snapshot.
+- `transparent/main_test.go` ideas (`clampToBounds`), the Win32 bindings in
+  `transparent/main.go` (`SetProcessDpiAwarenessContext`, virtual-screen
+  bounds, taskbar/foreground rects).
+- The VRM/VRMA assets as-is.
+- The JS viseme schedule algorithm in `internal/server/static/js/utils.js` as
+  the reference for the Go port.
+
+Nothing of the existing renderer is deleted until the native path passes the
+same acceptance tests (`Don't delete the existing renderer before the
+replacement is functional`).
+
+---
+
+## 1. Vulkan binding selection
+
+Candidates investigated:
+
+| Binding | Model | Windows | Maintenance | Verdict |
+|---|---|---|---|---|
+| `github.com/christerso/vulkan-go` | purego, no cgo, loader via `vkGetInstanceProcAddr` | Loader only opens `libvulkan.so` (Unix); Windows needs a local patch | Active (Vulkan 1.4 generated bindings) | **Chosen**, vendored with a one-function Windows loader patch |
+| `github.com/goki/vulkan` (v1.0.8) | cgo over the Vulkan C headers | Requires a Vulkan SDK / headers and a C toolchain for Windows | Low activity | Rejected: this machine has no Vulkan SDK, and cgo slows builds |
+| `github.com/vulkan-go/vulkan` | cgo | Needs headers + a Vulkan loader import library | Stale (2022) | Rejected for the same reasons |
+
+Decision: **`christerso/vulkan-go`**, because it is pure Go (no cgo, no
+Vulkan SDK), generated from the Vulkan 1.4 XML registry, and its only Windows
+gap is the loader open call. The binding is vendored into
+`native/third_party/` (Apache-2.0, license kept) and exactly one function,
+`Load()`, is patched to use `syscall.LoadLibrary("vulkan-1.dll")` +
+`GetProcAddress`. Everything else is untouched generated code.
+
+Verified: `go run . -info` enumerates both GPUs on this machine
+(AMD Radeon iGPU, NVIDIA GTX 1650) through the patched binding.
+
+Renderer thread model: the render loop runs on a goroutine locked with
+`runtime.LockOSThread()`; all Vulkan objects are owned by `renderer` and only
+touched from that thread. The window message loop and the render loop share
+the same thread in the prototype (Win32 messages are polled each frame), so no
+cross-thread Vulkan access exists by construction. Input events are recorded
+by the window procedure into plain fields that the render loop reads.
+
+---
+
+## 2. Native Windows presentation strategy
+
+Requirements: per-pixel transparency, click-through on transparent pixels,
+always-on-top, no focus stealing, and no full-frame CPU readback.
+
+Approaches to prototype (ordered by expected simplicity):
+
+**A. Direct Vulkan presentation to the HWND** (`VK_KHR_win32_surface`).
+Verified in the prototype: swapchain, acquire and present all return
+`VK_SUCCESS`, and the clear color is visible on the AMD iGPU. Transparency is
+*not* possible this way - `VkSwapchainCreateInfoKHR` only offers
+`CompositeAlphaOpaque` through the current helper, and DWM composites the
+window opaquely. This is the baseline for "Vulkan draws into a real window".
+
+**B. Offscreen Vulkan render + Win32 presentation** (`WS_EX_LAYERED` +
+`UpdateLayeredWindow`). Vulkan renders into a device image, the frame is
+copied to a DIB section (one CPU copy - acceptable at overlay sizes, and the
+only copy), and `UpdateLayeredWindow` gives per-pixel alpha and hit testing
+for free (the window is click-through on transparent pixels automatically).
+This is the most reliable transparency path on Windows and the fallback if C
+fails.
+
+**C. Vulkan + DirectComposition.** Render offscreen, share the image with
+D3D11 through `VK_KHR_external_memory_win32` +
+`VK_KHR_win32_keyed_mutex`, wrap it as a DXGI surface, and hand it to
+DirectComposition (or `DCompositionCreateSurfaceHandle`). True GPU-only
+composition with per-pixel alpha, but needs a D3D11 interop layer and careful
+fence sharing.
+
+**D. D3D11 presentation bridge.** Not needed unless C cannot obtain the
+Vulkan image handle; would mean rendering Vulkan offscreen and presenting
+through a D3D11 swapchain.
+
+Decision: keep A as the verified windowing baseline for development, and
+implement B first for the transparent overlay (simplest reliable per-pixel
+alpha + hit testing). Prototype C only if B's copy shows up in profiling.
+`WS_EX_TRANSPARENT` is never left permanently on the window; click-through is
+decided per pointer position (see section 6).
+
+Hybrid-GPU finding (verified on this machine): the AMD iGPU presents to the
+window correctly, while the NVIDIA GTX 1650's windowed presentation returns
+`VK_SUCCESS` but never reaches the display, although its offscreen rendering
+is correct (`-offscreen` uses the NVIDIA GPU). Device selection therefore
+needs a user-configurable GPU index, and the overlay should default to the
+GPU that drives the display. This is a driver/display-topology behavior, not a
+renderer bug.
+
+Shader toolchain: GLSL compiled to SPIR-V with `glslangValidator -V`
+(MSYS2 `mingw-w64-ucrt-x86_64-glslang`) and embedded with `go:embed`. The
+Windows `dxc.exe` on this machine has no SPIR-V codegen, so it is not used.
+
+---
+
+## 3. VRM parsing strategy
+
+glTF 2.0 is JSON plus one binary buffer, so a full third-party parser is not
+required. Options investigated:
+
+- **`qmuntal/gltf`** - the established Go glTF library; it preserves unknown
+  extensions, but Context7 has no documentation entry for it and it has not
+  been verified against VRM's extension set here.
+- **Custom thin parser over `encoding/json`** - VRM needs raw access to
+  `VRMC_vrm`, `VRMC_springBone`, `VRMC_materials_mtoon` and to accessor data
+  anyway; the glTF core is a small struct set (`nodes`, `meshes`,
+  `accessors`, `bufferViews`, `materials`, `textures`, `skins`).
+
+Decision: start with a custom parser (no new dependency, full access to
+extensions), structured as `internal/vrm`-style packages under `native/`
+(`gltf.go` for the container, `vrm0.go` / `vrm1.go` for the extensions). If the
+core parsing grows beyond ~500 lines, reconsider `qmuntal/gltf`.
+
+VRM 0.x and 1.0 differ mainly in extension names and coordinate conventions
+(0.x is `VRM`, right-handed with a -Z forward flip; 1.0 is `VRMC_vrm` and
+`VRMC_springBone`). Both are normalized into one internal representation:
+`Model { meshes, materials, textures, nodes, humanoid map, expressions,
+springJoints, lookAt }`.
+
+Asset compatibility document (required deliverable, kept next to the code)
+will track each feature as implemented / partial / unsupported.
+
+---
+
+## 4. MToon implementation
+
+MToon is a toon BRDF with a small, fixed feature set; the plan is a dedicated
+GLSL fragment shader:
+
+- Base color texture * shade color, with `shadingToony` controlling the
+  ramp: `mix(shade, lit, smoothstep(0, 1, (N.L * 0.5 + 0.5 + toony) * (1 + toony)))`.
+- Matcap (`matcapFactor * matcapTexture`) added after shading.
+- Rim lighting: `rimFactor * pow(1 - saturate(N.V), rimFresnelPower) * smoothstep(...)`.
+- Emission, outline (inverted hull pass with `outlineWidthMode` world/screen),
+  alpha cutoff/transparent blending.
+- `MToon` parameters map 1:1 from `VRMC_materials_mtoon` (1.0) and
+  `VRM.materialProperties` (0.x).
+
+The prototype's pipeline is opaque with depth testing; MToon needs an
+alpha-blended pipeline variant and a second outline pipeline. Compatibility
+target first: `mai.vrm`'s 8 materials (all MToon), then general cases.
+
+---
+
+## 5. Skeletal animation
+
+- Parse `skins[].joints`, `inverseBindMatrices`, and mesh `JOINTS_0` /
+  `WEIGHTS_0` attributes into 4-influence skinning.
+- Keep a bone hierarchy mirroring the glTF node tree, mapped to VRM humanoid
+  bones by name from the extension.
+- Skinning on the GPU: bone matrices go into a per-frame storage buffer
+  (mat4 palette); the vertex shader does the 4-weight blend. This avoids CPU
+  vertex transforms entirely.
+- CPU-side animation: sample VRMA clips (they are glTF animations keyed by
+  humanoid node names) with linear interpolation, evaluate the mixer each
+  frame, then compose layered animations (idle loop + one-shot actions +
+  procedural offsets).
+- Spring bones run on the CPU (per-joint Verlet/spring integration with the
+  collider spheres from `VRMC_springBone`) - typically 110 joints for
+  `mai.vrm`, cheap enough at 60 Hz.
+- Lip sync drives expression blend-shape weights (mouth vowels) from the
+  existing `AudioPlayer`-style timeline; the Go port reuses the viseme
+  schedule algorithm.
+
+---
+
+## 6. Character hit testing
+
+The window is not the hit target - the character is:
+
+1. Build interaction capsules for head, face, hair, torso, arms, hands, legs,
+   feet from the humanoid bone positions after skinning (capsule per bone
+   segment, radius from the mesh bounds).
+2. On mouse move, ray-cast the pointer ray against the capsules (and against
+   the actual mesh triangles for fine picking) in the renderer's world space.
+3. The hit result drives:
+   - `WM_NCHITTEST`: return `HTCLIENT` when the ray hits the character,
+     `HTTRANSPARENT` when it does not (passes the click to the window below).
+   - Cursor changes and interaction dispatch (head pat, grab, hand poke).
+4. Capsule positions are updated from the same skeleton state used to render,
+   so hitboxes cannot drift from visible geometry.
+
+Because `WM_NCHITTEST` runs in the window procedure (UI thread), the hit result
+must be computed from the last rendered skeleton snapshot, guarded by a small
+mutex or an atomic snapshot pointer. NCHITTEST must return fast - ray vs.
+capsules is microseconds; triangle-precise picking is only done on click, not
+on hover.
+
+Alternative for the layered path (B): `UpdateLayeredWindow` already gives
+per-pixel alpha hit testing for free - a transparent pixel passes through
+without any code. Then capsule testing is only needed for *semantic*
+interactions (head vs. body), not for pass-through.
+
+---
+
+## 7. Mouse input architecture
+
+- `WM_NCHITTEST` decides per position whether the window accepts the event.
+- On press over the character: `SetCapture(hwnd)` and record the grab point;
+  dragging moves the character (or window) with `SetWindowPos` while captured.
+- `WM_MOUSEMOVE` continues to arrive outside the window bounds while captured.
+- Release: `ReleaseCapture()` on `WM_LBUTTONUP`; handle
+  `WM_CAPTURECHANGED` to release state if capture is lost (e.g., alt-tab).
+- `WS_EX_NOACTIVATE` keeps Mai from stealing focus; she never activates on
+  click. Right-click opens the companion menu (a separate small popup).
+- Double-click reactions are classified from consecutive clicks within
+  `GetDoubleClickTime()`.
+
+The existing overlay already implements host-side dragging with capture
+(`transparent/main.go` `beginDrag`/`dragMove`/`endDrag`), which informs this.
+
+---
+
+## 8. Desktop physics
+
+A pure Go simulation independent of rendering, stepped at a fixed 60 Hz:
+
+- State: position, velocity, grounded flag, current surface reference.
+- Forces: gravity (`980 px/s^2` scaled by DPI), walk impulse, jump impulse.
+- Surfaces: horizontal segments (window top edges, taskbar top) with owner
+  window handles; the character lands when its feet cross a segment while
+  falling.
+- Collision: AABB against surface segments and screen bounds; horizontal
+  blocking against window sides.
+- States: idle, walk, run, jump, fall, land, sit, stand, grabbed (dragged by
+  the mouse). Each state maps to an animation clip; transitions are
+  crossfaded.
+- When a supporting window moves, the surface moves with it and the character
+  follows (anchored to the owner window's handle, not the raw screen rect).
+- When a supporting window disappears/minimizes, the surface vanishes and the
+  character falls.
+
+The renderer reads an immutable snapshot of the physics state each frame
+(atomic pointer or channel), so physics and rendering never share mutable
+state.
+
+---
+
+## 9. Application-window tracking
+
+Win32 APIs to use:
+
+- `EnumWindows` + `IsWindowVisible` + `GetWindowTextW` for the initial window
+  list.
+- `GetWindowRect` / `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` for
+  accurate bounds (DWM bounds exclude the invisible resize border).
+- `GetWindowPlacement` for minimized/maximized state.
+- `GetForegroundWindow` for the active window.
+- `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_DESTROY |
+  EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART/END, WINEVENT_OUTOFCONTEXT)`
+  to receive window moves/resizes/creation/destruction asynchronously.
+- `GetWindowLongPtr(GWL_EXSTYLE)` to skip tool windows, cloaked windows
+  (`DwmGetWindowAttribute DWMWA_CLOAKED`) and the character's own window.
+
+The hook callback feeds the tracker goroutine, which maintains a map
+`HWND -> {rect, title, z-order, state}`; the physics controller consumes
+surface candidates (top edges of visible windows) from it. Hooks are
+out-of-context (posted to our message queue), so no DLL injection is needed.
+
+---
+
+## 10. Go core integration
+
+The renderer stays a separate process (or an importable package later) and
+communicates over the existing companion WebSocket where possible:
+
+Go -> renderer (already existing notification names): `companion.phase`,
+`emotion.mai`, `emotion.detected`, `companion.prosody`, `tts.chunk` (binary),
+`companion.action`, `companion.dance`, `companion.automation`.
+
+Renderer -> Go (new JSON-RPC client messages on the same socket):
+`character.clicked`, `character.head_patted`, `character.drag_started`,
+`character.drag_released`, `character.surface_landed`,
+`character.surface_lost`, `character.animation_finished`.
+
+This keeps the protocol independent of Vulkan: the renderer is just another WS
+client of the existing hub, exactly like the browser overlay is today. A
+Go-native `Renderer` interface (`SetEmotion`, `PlayAnimation`, `SetLipSync`,
+`MoveCharacter`, ...) is defined in `native/renderer_api.go` for in-process
+use once the renderer becomes a package.
+
+---
+
+## 11. Performance targets
+
+GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
+
+- 60 FPS with `mai.vrm` (54k triangles, 8 materials) and depth-tested
+  rendering; measure before optimizing.
+- No per-frame CPU readbacks except the single copy in presentation path B.
+- One command buffer per frame in flight (2 frames), one fence wait per frame.
+- Idle throttling: when no animation, physics or input is active, render at
+  10 FPS or skip frames (overlay apps must not burn a core at idle).
+- Spring bones and skinning only run when the character is visible.
+- Measure with the prototype's frame timing before claiming any win.
+
+---
+
+## 12. Implementation order and current status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Audit + this design document | done |
+| 1 | Native Vulkan prototype: Win32 window, swapchain, depth-tested 3D cube, offscreen PNG readback | **verified** |
+| 2 | Native Windows overlay: per-pixel transparency + pass-through | planned (path B next) |
+| 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | planned |
+| 4 | Interaction: head hit testing, grab/drag, capture | planned |
+| 5 | Animation: expressions, skeletal animation, VRMA | planned |
+| 6 | Desktop physics | planned |
+| 7 | Window awareness (sit on edges) | planned |
+| 8 | Go integration (WS + Renderer interface) | planned |
+| 9 | Migration: remove WebView2 renderer after acceptance tests | planned |
+
+## 13. Prototype commands
+
+```sh
+cd native
+go run . -info                 # enumerate Vulkan devices
+go run .                       # window with the spinning cube
+go run . -offscreen 640x480 -out frame.png   # headless render + PNG readback
+go run . -validate -hidden -frames 3        # validation layer, no window
+go run . -gpu 0                # force the GPU that drives the display
+go test .                      # matrix math test
+```
+
+Shaders: `glslangValidator -V shaders/cube.vert -o shaders/cube_vs.spv` (and
+the fragment shader); the SPIR-V is committed and embedded, so no shader
+compiler is needed to build.
