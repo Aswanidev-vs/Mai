@@ -114,11 +114,6 @@ type Orchestrator struct {
 	ttsTurnOpen bool
 
 	skillsRunner *skills.Runner
-
-	// softStop is armed by a soft interrupt. The stream loop then stops
-	// handing sentences to TTS and cancels the turn, so audio stops at a
-	// sentence boundary instead of mid-word.
-	softStop atomic.Bool
 }
 
 func NewOrchestrator(
@@ -986,7 +981,6 @@ func (o *Orchestrator) handleConversation(ctx context.Context, text string, emot
 	// answer exists; compatibility mode defers TTS until the stream completes.
 	ctx, cancel := context.WithCancel(ctx)
 	gen := o.setTurnCancel(cancel)
-	o.softStop.Store(false)
 	defer func() {
 		cancel()
 		o.clearTurnCancel(gen)
@@ -1006,12 +1000,6 @@ func (o *Orchestrator) handleConversation(ctx context.Context, text string, emot
 	var spokenChars int
 
 	onChunk := func(chunk string) {
-		if o.softStop.Load() {
-			// Soft interrupt: whatever the player already has queued finishes,
-			// and the rest of the answer is dropped instead of spoken.
-			o.stopAtBoundary()
-			return
-		}
 		full.WriteString(chunk)
 		pending.WriteString(chunk)
 		// The spoken transcript is the single transcript source: publishTTS
@@ -1576,51 +1564,6 @@ func (o *Orchestrator) InterruptCurrent() {
 	}
 }
 
-// stopAtBoundary performs the soft half of an interrupt: the audio already
-// queued keeps playing to the end of its current sentence, and only then is
-// the turn cancelled. One-shot, so a provider that keeps sending tokens after
-// cancellation cannot loop here.
-func (o *Orchestrator) stopAtBoundary() {
-	if o.softStop.CompareAndSwap(true, false) {
-		log.Println("[Interrupt] Soft interrupt — stopping at the next sentence boundary")
-		o.InterruptCurrent()
-	}
-}
-
-// HandleInterrupt classifies a user utterance — or, for a barge-in caught before
-// ASR finished, whatever partial transcript exists — and applies the matching
-// duplex policy. Hard interrupts already stop the turn and tell the player to
-// halt; a soft interrupt arms the sentence-boundary stop. The returned policy
-// tells the caller what is left to do, which under a provider-managed session
-// is everything: stop local playback and let the provider cancel its own
-// response.
-func (o *Orchestrator) HandleInterrupt(text string, providerManaged bool) InterruptPolicy {
-	level := ClassifyInterrupt(text)
-	policy := PolicyFor(level, providerManaged)
-	switch policy {
-	case PolicyHard:
-		o.interrupts.RequestInterrupt(InterruptRequest{
-			Level: level, Source: "user", Message: text,
-		})
-	case PolicySoft:
-		speaking, processing := o.interrupts.State()
-		if speaking || processing {
-			o.softStop.Store(true)
-			log.Printf("[Interrupt] Soft interrupt from user (speaking=%v processing=%v)", speaking, processing)
-		}
-	}
-	return policy
-}
-
-// SetPipelineState publishes the audio pipeline's authoritative speaking and
-// processing flags to the interrupt manager. The pipeline knows when playback
-// really starts and stops; the orchestrator only infers it from the moment it
-// hands text to the player, so cmd/mai calls this from its playback and turn
-// transitions to keep the manager's view accurate.
-func (o *Orchestrator) SetPipelineState(speaking, processing bool) {
-	o.interrupts.SetState(speaking, processing)
-}
-
 func (o *Orchestrator) AnalyzeProsody(samples []float32, sampleRate int) personality.EmotionState {
 	features := o.prosody.Analyze(samples, sampleRate)
 	return o.prosody.DetectEmotion(features)
@@ -1652,10 +1595,6 @@ func (o *Orchestrator) GetUserModel() *UserModel {
 
 func (o *Orchestrator) GetProactiveEngine() *ProactiveEngine {
 	return o.proactive
-}
-
-func (o *Orchestrator) GetInterruptManager() *InterruptManager {
-	return o.interrupts
 }
 
 // publishEmotion lets the companion choose an empathetic response expression

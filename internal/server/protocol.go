@@ -55,6 +55,9 @@ const (
 	MethodAudioInput      = "audio.input"
 	MethodAudioInputStart = "audio.input.start"
 	MethodAudioInputStop  = "audio.input.stop"
+	// MethodInteraction reports a direct interaction with the companion
+	// character (head pat, drag, double click) so the core can acknowledge it.
+	MethodInteraction = "companion.interaction"
 )
 
 // Server → Client notifications
@@ -81,6 +84,12 @@ const (
 // ChatInputParams is the payload for chat.input.
 type ChatInputParams struct {
 	Text string `json:"text"`
+}
+
+// InteractionParams reports a touch interaction with the companion character.
+type InteractionParams struct {
+	Kind string `json:"kind"`
+	Part string `json:"part,omitempty"`
 }
 
 // ActionParams carries an explicit action/motion requested by the user.

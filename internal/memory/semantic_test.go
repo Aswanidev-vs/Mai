@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,31 @@ import (
 
 	"github.com/user/mai/pkg/interfaces"
 )
+
+// newTempDir creates a temporary directory with a cleanup that retries
+// os.RemoveAll. t.TempDir's cleanup runs once, and on Windows it can fail
+// transiently with "directory is not empty" right after files were written and
+// closed (indexers/antivirus briefly hold entries). Retrying makes the tests
+// about the store rather than the host's filesystem timing.
+func newTempDir(t *testing.T) string {
+	t.Helper()
+
+	dir, err := os.MkdirTemp("", "mai-test-*")
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		var lastErr error
+		for attempt := 0; attempt < 10; attempt++ {
+			if lastErr = os.RemoveAll(dir); lastErr == nil {
+				return
+			}
+			time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+		}
+		assert.NoError(t, lastErr, "remove temp dir %s", dir)
+	})
+
+	return dir
+}
 
 // mockLLM implements interfaces.LLMProvider for testing.
 type mockLLM struct {
@@ -138,7 +164,9 @@ func TestSemanticStore_AppendOnlyPersistence(t *testing.T) {
 }
 
 func TestSemanticStore_LoadsJSONLTailAlongsideSnapshot(t *testing.T) {
-	dir := t.TempDir()
+	defer goleak.VerifyNone(t)
+
+	dir := newTempDir(t)
 	store := NewSemanticStore(&mockLLM{}, dir)
 	require.NoError(t, store.AddFact(interfaces.MemoryEntry{ID: "snapshot", Content: "first", Timestamp: 1}))
 	require.NoError(t, store.Compact())

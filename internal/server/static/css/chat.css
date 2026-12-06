@@ -274,3 +274,18 @@
     opacity: 0.8;
     margin-top: 8px;
 }
+
+/* The chat panel is 420px wide on desktop, which is wider than a phone
+   viewport and clipped the input off the left edge. On small screens it
+   becomes the whole surface instead of a side rail. */
+@media (max-width: 640px) {
+    .chat-panel {
+        width: 100%;
+        border-left: none;
+    }
+
+    .chat-input-area {
+        padding: 12px 14px;
+    }
+}
+

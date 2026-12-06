@@ -128,9 +128,10 @@ ws.on('chat.response', (params) => {
         // Rebuild the viseme schedule as spoken sentences arrive, so it is
         // ready before/during audio playback instead of only at stream end.
         character.prepareVisemes(params.text);
-        // Queue the reset now; AudioPlayer applies it when this sentence's
-        // first PCM is actually scheduled on the AudioContext timeline.
-        audio.beginVisemeUtterance();
+        // Bind it to this sentence's audio segment. PCM is scheduled ahead of
+        // playback, so the schedule must travel with its sentence rather than
+        // overwrite a global one.
+        audio.queueVisemeSchedule(character.visemeSchedule);
     }
     if (params.done) {
         chat.finalizeMessage();

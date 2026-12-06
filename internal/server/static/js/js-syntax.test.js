@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
-const directories = ['internal/server/static/js', 'transparent/web/js'];
+const directories = ['internal/server/static/js'];
 
 test('every served JavaScript file parses', () => {
     for (const dir of directories) {

@@ -1285,7 +1285,12 @@ class CharacterRenderer {
     _updateLipSync(delta) {
         if (!this.vrm?.expressionManager) return;
 
-        const active = this.speaking && this.visemeSchedule && this.visemeSchedule.length > 0 && this.visemeDuration > 0;
+        // The schedule bound to the sentence under the playhead. Fall back to
+        // the latest prepared schedule when no audio player is attached.
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
+        const active = this.speaking && (viseme
+            || (this.visemeSchedule && this.visemeSchedule.length > 0 && this.visemeDuration > 0));
 
         // Initialize lip sync state if needed
         if (!this.lipSyncState) {
@@ -1344,9 +1349,13 @@ class CharacterRenderer {
         const silent = amp < LIP_SILENCE_VOL || now - this.lipSyncState.lastActiveAt > LIP_IDLE_MS;
 
         // The viseme schedule only picks WHICH vowel shape to show, not how open.
-        const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-        const phase = clamp(playhead / this.visemeDuration, 0, 1);
-        const seg = visemeSegmentAt(this.visemeSchedule, phase);
+        let seg = null;
+        if (viseme) {
+            seg = visemeSegmentAt(viseme.segments, viseme.phase);
+        } else if (this.visemeSchedule && this.visemeDuration > 0) {
+            const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
+            seg = visemeSegmentAt(this.visemeSchedule, clamp(playhead / this.visemeDuration, 0, 1));
+        }
         const currentVowel = seg ? Object.keys(VOWEL_MAP).find(k => VOWEL_MAP[k] === seg.viseme) : null;
 
         // Distribute openness to the active vowel (small neutral opening on
@@ -1376,8 +1385,14 @@ class CharacterRenderer {
         this.lipSyncRelease.lastForcedValue = maxWeight;
     }
 
-    // True 0..1 amplitude from the live audio waveform (time domain).
+    // True 0..1 amplitude from the live audio waveform (time domain). Prefer
+    // the decoded PCM window: it is sample-accurate and also works for muted
+    // (local-speaker) mirrors whose analyser tap is silent.
     _computeRMS() {
+        if (this.audioPlayer && typeof this.audioPlayer.getLevel === 'function') {
+            const level = this.audioPlayer.getLevel();
+            if (level > 0) return level;
+        }
         if (!this.analyser) return 0;
         if (!this.timeData || this.timeData.length !== this.analyser.fftSize) {
             this.timeData = new Uint8Array(this.analyser.fftSize);
@@ -1905,9 +1920,16 @@ class CharacterRenderer {
     }
 
     // Measured from the rendered sentence, not guessed from punctuation.
+    // Prosody for the next sentence usually arrives while the previous one is
+    // still speaking, so this only stores it; prepareVisemes applies it to the
+    // sentence it is actually given instead of re-timing the one already
+    // scheduled. A sentence that was prepared but has not started speaking is
+    // the only one safe to refresh in place.
     setProsody(p) {
         this.prosody = p || null;
-        if (this._lastUtteranceText) this.prepareVisemes(this._lastUtteranceText);
+        if (!this.speaking && this.visemeSchedule && this._lastUtteranceText) {
+            this.prepareVisemes(this._lastUtteranceText);
+        }
     }
 
     setSpeaking(s) {
@@ -2249,14 +2271,13 @@ class CharacterRenderer {
         }
 
         // Subtle head tilt on questions (detected by viseme schedule ending)
-        if (this.visemeSchedule && this.visemeDuration > 0) {
-            const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-            const phase = playhead / this.visemeDuration;
-            // In the last 20% of speech, check if utterance ends with question
-            if (phase > 0.8 && this._lastUtteranceEndsWithQuestion) {
-                const head = h.getNormalizedBoneNode('head');
-                if (head) head.rotation.z += 0.015 * (phase - 0.8) * 5; // gentle tilt
-            }
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
+        const phase = viseme ? viseme.phase : (this.visemeDuration > 0
+            ? (this.audioPlayer ? this.audioPlayer.getPlayhead() : 0) / this.visemeDuration : 0);
+        if (phase > 0.8 && this._lastUtteranceEndsWithQuestion) {
+            const head = h.getNormalizedBoneNode('head');
+            if (head) head.rotation.z += 0.015 * (phase - 0.8) * 5; // gentle tilt
         }
 
         // Breathing increases during speech (using air to speak)
@@ -2287,8 +2308,11 @@ class CharacterRenderer {
     _updateSentencePitch(delta) {
         if (!this.speaking || !this.vrm?.humanoid) return;
 
+        const viseme = this.audioPlayer && typeof this.audioPlayer.getVisemeState === 'function'
+            ? this.audioPlayer.getVisemeState() : null;
         const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-        const phase = this.visemeDuration > 0 ? playhead / this.visemeDuration : 0;
+        const phase = viseme ? viseme.phase
+            : (this.visemeDuration > 0 ? playhead / this.visemeDuration : 0);
 
         // Detect sentence type from last prepared text
         const text = this._lastUtteranceText || '';
@@ -2504,8 +2528,13 @@ class CharacterRenderer {
         const sorted = this.frameSamples.slice().sort((a, b) => a - b);
         const p95 = sorted[Math.floor(sorted.length * 0.95)] || 0;
         const info = this.renderer.info;
-        this.debugHud.textContent = `p95 ${p95.toFixed(1)}ms  draw ${info.render.drawCalls}  tris ${info.render.triangles}\n`
-            + `geo ${info.memory.geometries}  tex ${info.memory.textures}  quality ${this.quality}`;
+        const tts = this.audioPlayer && this.audioPlayer.stats;
+        const ttsLine = tts
+            ? `\ntts ${tts.chunks}ch ${tts.seconds.toFixed(1)}s done ${tts.done} gaps ${tts.gaps}`
+            : '';
+        this.debugHud.textContent = `p95 ${p95.toFixed(1)}ms  draw ${info.render.calls}  tris ${info.render.triangles}\n`
+            + `geo ${info.memory.geometries}  tex ${info.memory.textures}  quality ${this.quality}`
+            + ttsLine;
     }
 
     // One motivated light direction; its colour follows the time of day and

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -106,7 +105,7 @@ func TestBridgeBroadcastsTTSChunkAsBinaryFrame(t *testing.T) {
 	bus.Publish(interfaces.Event{
 		Type: "tts.audio.chunk",
 		Payload: map[string]interface{}{
-			"audio":            base64.StdEncoding.EncodeToString(pcm),
+			"pcm":              pcm,
 			"sample_rate":      16000,
 			"done":             true,
 			"muted":            true,
@@ -114,14 +113,16 @@ func TestBridgeBroadcastsTTSChunkAsBinaryFrame(t *testing.T) {
 		},
 	})
 
-	var frame []byte
+	var out outboundMessage
 	select {
-	case out := <-hub.broadcast:
-		assert.True(t, out.binary, "TTS chunks must go out as binary frames")
-		frame = out.data
+	case out = <-hub.broadcast:
 	case <-time.After(time.Second):
 		t.Fatal("no binary TTS frame broadcast")
 	}
+	assert.True(t, out.binary, "TTS chunks must go out as binary frames")
+	assert.True(t, out.reliable, "TTS chunks must be reliable")
+	assert.True(t, out.done, "done chunk must carry the reset marker")
+	frame := out.data
 	require.GreaterOrEqual(t, len(frame), ttsChunkHeaderSize)
 	assert.Equal(t, byte(frameTagTTSChunk), frame[0])
 	assert.Equal(t, uint32(16000), binary.LittleEndian.Uint32(frame[1:5]))
