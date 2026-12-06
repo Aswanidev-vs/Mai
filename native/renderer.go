@@ -104,8 +104,9 @@ type renderer struct {
 	lastFrame time.Time
 
 	// Animation (Phase 5).
-	idle    playbackState
-	actions []playbackState
+	idle     playbackState
+	actions  []playbackState
+	animTime float32
 }
 
 // rendererOptions configures one renderer instance.

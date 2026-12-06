@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/user/mai/native/vrm"
@@ -40,6 +41,7 @@ func main() {
 	vrmPath := flag.String("vrm", "", "render this VRM model instead of the demo cube")
 	vrmaPath := flag.String("vrma", "", "play this VRMA animation as the looping idle motion")
 	seek := flag.Float64("seek", 0, "start the idle animation at this time (seconds)")
+	exprFlag := flag.String("expr", "", "set expressions for testing, e.g. aa=1,blink=0.5")
 	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
 	selftest := flag.Bool("selftest", false, "run the synthetic-input interaction self-test and exit")
 	flag.Parse()
@@ -73,6 +75,23 @@ func main() {
 		idleClip = &clips[0]
 		if debugCharacter {
 			fmt.Printf("[ANIM] %s: %d channels, %.2fs\n", idleClip.Name, len(idleClip.Channels), idleClip.Duration)
+		}
+	}
+	if *exprFlag != "" && char != nil {
+		for _, kv := range strings.Split(*exprFlag, ",") {
+			name, val, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			var w float32
+			fmt.Sscanf(val, "%f", &w)
+			char.setExpression(name, w)
+		}
+		char.blendMorphs()
+		if debugCharacter && len(char.Meshes) > 0 {
+			m := char.Meshes[0]
+			fmt.Printf("[EXPR] morph targets=%d, base vertex changed=%v\n",
+				len(m.MorphWeights), m.Vertices[0] != m.BaseVertices[0])
 		}
 	}
 

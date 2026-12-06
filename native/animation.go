@@ -139,6 +139,20 @@ func (r *renderer) poseCharacter(dt float32) {
 		}
 	}
 	d.updateJointMatrices()
+
+	// Expressions: a short blink window every few seconds, then blend the
+	// morph targets. Lip sync and emotion feed the same expression state.
+	r.animTime += dt
+	if len(d.Expressions) > 0 {
+		const blinkPeriod, blinkDuration = 3.4, 0.15
+		t := float32(math.Mod(float64(r.animTime), blinkPeriod))
+		w := float32(0)
+		if t < blinkDuration {
+			w = float32(math.Sin(float64(t / blinkDuration * math.Pi)))
+		}
+		d.setExpression("blink", w)
+		d.blendMorphs()
+	}
 	if debugCharacter && r.frame < 2 {
 		bad := 0
 		for _, m := range d.JointMatrices {

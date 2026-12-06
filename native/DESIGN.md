@@ -426,7 +426,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
-| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback + animated hitboxes + head-pat reaction verified; expressions, morph targets, spring bones and lip sync pending (see VRM_COMPAT.md) |
+| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets (CPU blend), blink and head-pat reaction verified; spring bones and audio-driven lip sync pending |
 | 6 | Desktop physics | planned |
 | 7 | Window awareness (sit on edges) | planned |
 | 8 | Go integration (WS + Renderer interface) | planned |

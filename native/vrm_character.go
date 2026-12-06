@@ -120,7 +120,8 @@ func loadCharacter(path string) (*characterData, error) {
 
 	// Geometry: interleave the attributes the skinned shader consumes. A mesh
 	// is skinned by the skin of the node that references it.
-	for _, node := range doc.Nodes {
+	nodeMeshIndex := map[int]int{} // VRM mesh node -> first character mesh built for it
+	for nodeIdx, node := range doc.Nodes {
 		if node.Mesh < 0 || node.Mesh >= len(doc.Meshes) {
 			continue
 		}
@@ -165,9 +166,55 @@ func loadCharacter(path string) (*characterData, error) {
 				})
 				material = len(data.Materials) - 1
 			}
-			data.Meshes = append(data.Meshes, characterMesh{
-				Vertices: verts, Indices: prim.Indices, Material: material,
-			})
+			mesh := characterMesh{
+				Vertices: verts, Indices: prim.Indices, Material: material, Node: nodeIdx,
+			}
+			// Morph targets are kept as deltas over the base vertices.
+			for _, target := range prim.Targets {
+				if len(target.Positions) < vertCount*3 {
+					continue
+				}
+				mesh.MorphPositions = append(mesh.MorphPositions, target.Positions)
+				mesh.MorphNormals = append(mesh.MorphNormals, target.Normals)
+				mesh.MorphWeights = append(mesh.MorphWeights, 0)
+			}
+			if len(mesh.MorphPositions) > 0 {
+				mesh.BaseVertices = make([]characterVertex, vertCount)
+				copy(mesh.BaseVertices, verts)
+			}
+			if _, seen := nodeMeshIndex[nodeIdx]; !seen {
+				nodeMeshIndex[nodeIdx] = len(data.Meshes)
+			}
+			data.Meshes = append(data.Meshes, mesh)
+		}
+	}
+
+	// Expressions: resolve each morph-target bind to a character mesh and
+	// attach it to that target as a blend source.
+	data.ExprWeights = map[string]float32{}
+	if doc.VRM != nil {
+		data.Expressions = map[string]expressionDef{}
+		for name, expr := range doc.VRM.Expressions {
+			def := expressionDef{}
+			for _, bind := range expr.MorphTargetBinds {
+				first, ok := nodeMeshIndex[bind.Node]
+				if !ok {
+					continue
+				}
+				// A bind applies to every primitive of the node, like three-vrm.
+				for mi := first; mi < len(data.Meshes) && data.Meshes[mi].Node == bind.Node; mi++ {
+					mesh := &data.Meshes[mi]
+					if bind.Index < 0 || bind.Index >= len(mesh.MorphPositions) {
+						continue
+					}
+					mesh.MorphSources = appendTargetSource(mesh.MorphSources, bind.Index,
+						morphSource{Expression: name, Weight: bind.Weight})
+					def.Binds = append(def.Binds, expressionBind{Mesh: mi, Target: bind.Index, Weight: bind.Weight})
+				}
+			}
+			if len(def.Binds) > 0 {
+				data.Expressions[name] = def
+			}
 		}
 	}
 
@@ -195,6 +242,17 @@ func loadCharacter(path string) (*characterData, error) {
 		fmt.Printf("[VRM] %d draws, %d vertices, %d indices, %d materials, %d textures, %d joints\n",
 			len(data.Meshes), totalVerts, totalIdx, len(data.Materials), len(data.Textures), len(data.JointMatrices))
 		fmt.Printf("[VRM] bounds min=%v max=%v\n", data.BoundsMin, data.BoundsMax)
+		morphable := 0
+		for _, m := range data.Meshes {
+			if len(m.MorphPositions) > 0 {
+				morphable++
+			}
+		}
+		fmt.Printf("[VRM] expressions=%d morphable meshes=%d", len(data.Expressions), morphable)
+		if aa, ok := data.Expressions["aa"]; ok {
+			fmt.Printf(", aa binds=%d first=%+v", len(aa.Binds), aa.Binds[0])
+		}
+		fmt.Println()
 		for i, m := range data.Materials {
 			fmt.Printf("[VRM] mat %d: base=%v shade=%v toony=%.2f shift=%.2f cutoff=%.2f mode=%d tex=%d\n",
 				i, m.BaseColor, m.Shade, m.Toony, m.Shift, m.AlphaCutoff, m.AlphaMode, m.Texture)

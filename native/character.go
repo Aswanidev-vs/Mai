@@ -52,6 +52,42 @@ type characterMesh struct {
 	Vertices []characterVertex
 	Indices  []uint32
 	Material int
+	Node     int // node that instantiates this primitive
+
+	// Morph targets (expressions). Only meshes with targets carry these;
+	// they are blended on the CPU into a host-visible vertex buffer.
+	MorphPositions [][]float32 // per target: len(Vertices)*3
+	MorphNormals   [][]float32 // per target: len(Vertices)*3, may be nil
+	MorphWeights   []float32   // current weight per target
+	MorphSources   [][]morphSource
+	BaseVertices   []characterVertex
+}
+
+// morphSource contributes to one morph target's weight.
+type morphSource struct {
+	Expression string
+	Weight     float32
+}
+
+// appendTargetSource adds a source to the per-target source list.
+func appendTargetSource(sources [][]morphSource, target int, src morphSource) [][]morphSource {
+	for len(sources) <= target {
+		sources = append(sources, nil)
+	}
+	sources[target] = append(sources[target], src)
+	return sources
+}
+
+// expressionBind drives one morph target of one mesh.
+type expressionBind struct {
+	Mesh   int
+	Target int
+	Weight float32
+}
+
+// expressionDef is one VRM expression (aa, blink, happy, ...).
+type expressionDef struct {
+	Binds []expressionBind
 }
 
 // nodeTRS is one node's local transform.
@@ -88,6 +124,10 @@ type characterData struct {
 	PaletteNodes []int  // palette index -> node index
 	InverseBind  []mat4 // per palette entry
 	Global       []mat4 // scratch: world matrix per node
+
+	// Expressions (morph target blends keyed by VRM expression name).
+	Expressions map[string]expressionDef
+	ExprWeights map[string]float32
 }
 
 // hitboxDef is a capsule definition tied to two humanoid bones, so the
@@ -119,6 +159,71 @@ func (d *characterData) updateHitboxes() {
 			B:      [3]float32{b[12], b[13], b[14]},
 			Radius: def.Radius,
 		})
+	}
+}
+
+// setExpression sets one expression weight (0..1). Lip sync, blink and emotion
+// all drive expressions through this.
+func (d *characterData) setExpression(name string, weight float32) {
+	if weight < 0 {
+		weight = 0
+	}
+	if weight > 1 {
+		weight = 1
+	}
+	if d.ExprWeights == nil {
+		d.ExprWeights = map[string]float32{}
+	}
+	d.ExprWeights[name] = weight
+}
+
+// blendMorphs recomputes morph target weights from the expression state and
+// rewrites the vertices of every mesh that changed.
+func (d *characterData) blendMorphs() {
+	for mi := range d.Meshes {
+		m := &d.Meshes[mi]
+		if len(m.MorphPositions) == 0 {
+			continue
+		}
+		changed := false
+		for ti := range m.MorphWeights {
+			var w float32
+			if ti < len(m.MorphSources) {
+				for _, src := range m.MorphSources[ti] {
+					w += d.ExprWeights[src.Expression] * src.Weight
+				}
+			}
+			if w > 1 {
+				w = 1
+			}
+			if w != m.MorphWeights[ti] {
+				m.MorphWeights[ti] = w
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		copy(m.Vertices, m.BaseVertices)
+		for ti, w := range m.MorphWeights {
+			if w == 0 || ti >= len(m.MorphPositions) {
+				continue
+			}
+			pos := m.MorphPositions[ti]
+			for v := range m.Vertices {
+				m.Vertices[v].Pos[0] += pos[v*3] * w
+				m.Vertices[v].Pos[1] += pos[v*3+1] * w
+				m.Vertices[v].Pos[2] += pos[v*3+2] * w
+			}
+			if ti < len(m.MorphNormals) && len(m.MorphNormals[ti]) >= len(m.Vertices)*3 {
+				nrm := m.MorphNormals[ti]
+				for v := range m.Vertices {
+					m.Vertices[v].Normal[0] += nrm[v*3] * w
+					m.Vertices[v].Normal[1] += nrm[v*3+1] * w
+					m.Vertices[v].Normal[2] += nrm[v*3+2] * w
+				}
+			}
+		}
 	}
 }
 
@@ -170,6 +275,8 @@ type charDraw struct {
 	indexCount   uint32
 	material     int
 	push         materialPush
+	mesh         int            // index into characterData.Meshes
+	mapped       unsafe.Pointer // host-visible vertex memory (morphable meshes)
 }
 
 // characterRender owns the GPU resources of the loaded model.
@@ -315,9 +422,24 @@ func (r *renderer) initCharacter(data *characterData) error {
 	}
 
 	// ── Geometry ──
-	for _, mesh := range data.Meshes {
+	for mi, mesh := range data.Meshes {
 		var vb, ib vk.AllocBuffer
-		if vb, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(mesh.Vertices), vk.BufferUsageVertexBuffer); err != nil {
+		var mapped unsafe.Pointer
+		if len(mesh.MorphPositions) > 0 {
+			// Morphable meshes are rewritten on the CPU every time an
+			// expression changes, so their vertex memory is host-visible
+			// (no staging round trip per frame).
+			if vb, err = r.device.CreateBuffer(r.pd, vk.BufferConfig{
+				Size:       vk.DeviceSize(len(mesh.Vertices) * int(vrmVertexSize)),
+				Usage:      vk.BufferUsageVertexBuffer,
+				Properties: vk.MemoryHostVisible | vk.MemoryHostCoherent,
+				Map:        true,
+			}); err != nil {
+				return err
+			}
+			mapped = vb.Mapped
+			vk.CopyToMapped(mapped, asBytes(mesh.Vertices))
+		} else if vb, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(mesh.Vertices), vk.BufferUsageVertexBuffer); err != nil {
 			return err
 		}
 		if ib, err = r.device.CreateDeviceLocalBuffer(r.pd, r.queue, r.pool, asBytes(mesh.Indices), vk.BufferUsageIndexBuffer); err != nil {
@@ -333,7 +455,7 @@ func (r *renderer) initCharacter(data *characterData) error {
 		}
 		c.draws = append(c.draws, charDraw{
 			vertexBuffer: vb, indexBuffer: ib, indexCount: uint32(len(mesh.Indices)),
-			material: mesh.Material, push: push,
+			material: mesh.Material, push: push, mesh: mi, mapped: mapped,
 		})
 	}
 	return nil
@@ -412,6 +534,10 @@ func (r *renderer) recordCharacter(fi int) {
 			// the shader. Only BLEND needs the blended pipeline.
 			if (r.charData.Materials[d.material].AlphaMode == 2) != blendPass {
 				continue
+			}
+			if d.mapped != nil {
+				// Morph targets were blended on the CPU this frame.
+				vk.CopyToMapped(d.mapped, asBytes(r.charData.Meshes[d.mesh].Vertices))
 			}
 			cmd.BindDescriptorSet(c.pipelineLayout, 1, c.sets1[d.material])
 			cmd.PushConstants(c.pipelineLayout, vk.ShaderStageVertex|vk.ShaderStageFragment, 0,

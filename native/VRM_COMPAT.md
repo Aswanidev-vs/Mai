@@ -32,7 +32,11 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | `VRM` (0.x) humanoid bones | yes | thumb bones remapped to 1.0 names |
 | `VRMC_springBone` | parsed | simulation not implemented yet |
 | `VRM` (0.x) spring bones | parsed | simulation not implemented yet |
-| Expressions (`VRMC_vrm.expressions`) | parsed | not yet bound to the GPU |
+| Expressions (`VRMC_vrm.expressions`, 0.x `blendShapeMaster`) | yes | morph-target binds blended on the CPU; material color expressions not handled |
+| Facial morph targets | yes | host-visible vertex buffer, face mesh only in mai.vrm |
+| Blink | yes | procedural blink drives the `blink` expression |
+| Look-at / gaze | no | parsed bone data not used yet |
+| Lip sync | partial | `aa/ih/ou/ee/oh` expressions are driveable; audio analysis is Phase 8 |
 | Look-at | unparsed | |
 | First-person data | unparsed | |
 
@@ -54,8 +58,8 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | Texture mipmaps / anisotropy | no | single mip level |
 | Spring bones | no | parsed; simulation pending |
 | VRMA animation | yes | idle clip playback (LINEAR keyframes) |
-| Expressions / blink / look-at | no | expressions parsed; GPU binding pending |
-| Facial morph targets | no | parsed; GPU binding pending |
+| Expressions / blink | yes | CPU morph blend, procedural blink |
+| Look-at / gaze | no | |
 
 ## Coordinate conventions
 
