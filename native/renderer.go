@@ -65,7 +65,8 @@ type renderer struct {
 	offscreen       bool
 	offscreenWidth  uint32
 	offscreenHeight uint32
-	capturePath     string
+	clearColor      [4]float32
+	presentFrame    func(raw []byte, w, h uint32) error
 	color           vk.AllocImage
 	colorView       vk.ImageView
 	readback        vk.AllocBuffer
@@ -86,10 +87,11 @@ type renderer struct {
 	hasMessenger   bool
 }
 
-func newRenderer(w *nativeWindow, validate bool, gpuIndex int, offscreen bool, width, height uint32, capturePath string) (*renderer, error) {
+func newRenderer(w *nativeWindow, validate bool, gpuIndex int, offscreen bool, width, height uint32, present func(raw []byte, w, h uint32) error) (*renderer, error) {
 	r := &renderer{
 		window: w, validate: validate, gpuIndex: gpuIndex,
-		offscreen: offscreen, offscreenWidth: width, offscreenHeight: height, capturePath: capturePath,
+		offscreen: offscreen, offscreenWidth: width, offscreenHeight: height, presentFrame: present,
+		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 	}
 	if err := r.init(); err != nil {
 		r.destroy()
@@ -351,7 +353,7 @@ func (r *renderer) draw(angle float32) error {
 			return err
 		}
 		r.frame++
-		return r.readbackColor(r.capturePath)
+		return r.readbackPixels()
 	}
 	if err := r.device.WaitFence(r.inFlight[fi], math.MaxUint64); err != nil {
 		return err
@@ -401,7 +403,7 @@ func (r *renderer) recordAndSubmit(fb vk.Framebuffer, cmd vk.CommandBuffer, angl
 	}
 	area := vk.Rect2D{Extent: r.extent}
 	cmd.BeginRenderPass(r.renderPass, fb, area, []vk.ClearValue{
-		vk.ClearColor(0.09, 0.09, 0.13, 1.0), vk.ClearDepthStencil(1.0, 0),
+		vk.ClearColor(r.clearColor[0], r.clearColor[1], r.clearColor[2], r.clearColor[3]), vk.ClearDepthStencil(1.0, 0),
 	})
 	cmd.SetViewport(vk.Viewport{Width: float32(r.extent.Width), Height: float32(r.extent.Height), MaxDepth: 1})
 	cmd.SetScissor(area)

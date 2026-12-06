@@ -118,10 +118,10 @@ func (r *renderer) initOffscreen(width, height uint32) error {
 	return err
 }
 
-// readbackColor copies the rendered color image (already in
-// TRANSFER_SRC_OPTIMAL after the render pass) into host memory and writes it as
-// a PNG.
-func (r *renderer) readbackColor(path string) error {
+// readbackPixels copies the rendered color image (already in
+// TRANSFER_SRC_OPTIMAL after the render pass) into host memory and hands the
+// BGRA pixels to the renderer's present callback.
+func (r *renderer) readbackPixels() error {
 	cmd := r.cmds[0]
 	if err := cmd.Reset(); err != nil {
 		return err
@@ -157,11 +157,14 @@ func (r *renderer) readbackColor(path string) error {
 		return err
 	}
 
-	w, h := int(r.extent.Width), int(r.extent.Height)
-	// Swapchain-style format is BGRA in memory; convert to RGBA for PNG.
-	raw := unsafe.Slice((*byte)(r.readback.Mapped), w*h*4)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for i := 0; i < w*h; i++ {
+	raw := unsafe.Slice((*byte)(r.readback.Mapped), int(r.extent.Width)*int(r.extent.Height)*4)
+	return r.presentFrame(raw, r.extent.Width, r.extent.Height)
+}
+
+// writePNG is the default present callback: BGRA -> RGBA, saved as a PNG.
+func writePNG(path string, raw []byte, w, h uint32) error {
+	img := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
+	for i := 0; i < int(w)*int(h); i++ {
 		img.Pix[i*4+0] = raw[i*4+2]
 		img.Pix[i*4+1] = raw[i*4+1]
 		img.Pix[i*4+2] = raw[i*4+0]

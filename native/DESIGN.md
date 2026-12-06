@@ -138,7 +138,7 @@ copied to a DIB section (one CPU copy - acceptable at overlay sizes, and the
 only copy), and `UpdateLayeredWindow` gives per-pixel alpha and hit testing
 for free (the window is click-through on transparent pixels automatically).
 This is the most reliable transparency path on Windows and the fallback if C
-fails.
+fails. **Implemented in the prototype (`-overlay`).**
 
 **C. Vulkan + DirectComposition.** Render offscreen, share the image with
 D3D11 through `VK_KHR_external_memory_win32` +
@@ -156,6 +156,27 @@ implement B first for the transparent overlay (simplest reliable per-pixel
 alpha + hit testing). Prototype C only if B's copy shows up in profiling.
 `WS_EX_TRANSPARENT` is never left permanently on the window; click-through is
 decided per pointer position (see section 6).
+
+Phase 2 results (verified on this machine):
+
+- `-overlay` creates a `WS_POPUP` window with
+  `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, no
+  `WS_EX_TRANSPARENT`.
+- The Vulkan frame (alpha-0 clear, opaque cube) is premultiplied into a
+  top-down 32-bit DIB and presented with `UpdateLayeredWindow(ULW_ALPHA)`.
+- Alpha distribution of a presented frame: 59724 transparent, 0 partial,
+  30276 opaque pixels (300x300).
+- `WindowFromPoint` over a transparent pixel returns the underlying
+  application window; over the character it returns the overlay HWND. This is
+  the OS's own per-pixel hit test, so clicks pass through where nothing is
+  drawn.
+- `PrintWindow(PW_RENDERFULLCONTENT)` of the overlay returns the cube's face
+  colors at the center, proving the layered content is present.
+- Limitation of this automation session: ordinary screen captures
+  (`CopyFromScreen`) do not include the layered window's GPU-composited
+  content, so the overlay was verified through `WindowFromPoint` and
+  `PrintWindow` rather than a photograph of the desktop. A human-visible
+  click test on a real desktop remains the final acceptance check.
 
 Hybrid-GPU finding (verified on this machine): the AMD iGPU presents to the
 window correctly, while the NVIDIA GTX 1650's windowed presentation returns
@@ -380,7 +401,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 |---|---|---|
 | 0 | Audit + this design document | done |
 | 1 | Native Vulkan prototype: Win32 window, swapchain, depth-tested 3D cube, offscreen PNG readback | **verified** |
-| 2 | Native Windows overlay: per-pixel transparency + pass-through | planned (path B next) |
+| 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | planned |
 | 4 | Interaction: head hit testing, grab/drag, capture | planned |
 | 5 | Animation: expressions, skeletal animation, VRMA | planned |
@@ -395,6 +416,7 @@ GTX 1650 4 GB, Ryzen 5 5600H, 16 GB RAM:
 cd native
 go run . -info                 # enumerate Vulkan devices
 go run .                       # window with the spinning cube
+go run . -overlay -w 320 -h 480 # transparent click-through layered overlay
 go run . -offscreen 640x480 -out frame.png   # headless render + PNG readback
 go run . -validate -hidden -frames 3        # validation layer, no window
 go run . -gpu 0                # force the GPU that drives the display

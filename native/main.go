@@ -1,12 +1,14 @@
 //go:build windows
 
-// Command native is the Phase 1 prototype of Mai's native companion renderer:
-// a Win32 window presenting a spinning, depth-tested 3D cube through Vulkan.
-// No WebView2, no browser, no cgo.
+// Command native is the native companion renderer prototype for Mai: a Win32
+// window drawing a spinning, depth-tested 3D cube through Vulkan, plus a
+// transparent layered-overlay mode. No WebView2, no browser, no cgo.
 //
-//	go run . -info          # list Vulkan devices and exit
-//	go run .                # windowed, runs until closed
-//	go run . -frames 3 -hidden   # headless self-test of the whole pipeline
+//	go run . -info                        # list Vulkan devices and exit
+//	go run .                              # windowed, runs until closed
+//	go run . -frames 3 -hidden             # headless self-test of the pipeline
+//	go run . -offscreen 640x480 -out f.png # headless render + PNG readback
+//	go run . -overlay -x 1000 -y 100 -w 320 -h 480  # transparent click-through overlay
 package main
 
 import (
@@ -32,6 +34,7 @@ func main() {
 	gpuIndex := flag.Int("gpu", -1, "physical device index to use (-1 = prefer discrete GPU)")
 	offscreen := flag.String("offscreen", "", "render one frame offscreen at WxH, write a PNG to -out, and exit")
 	out := flag.String("out", "native_frame.png", "PNG path for -offscreen")
+	overlay := flag.Bool("overlay", false, "transparent click-through layered overlay instead of an opaque window")
 	flag.Parse()
 
 	if *info {
@@ -43,12 +46,14 @@ func main() {
 	}
 
 	if *offscreen != "" {
-		var w, h uint32
-		if _, err := fmt.Sscanf(*offscreen, "%dx%d", &w, &h); err != nil || w == 0 || h == 0 {
-			fmt.Fprintln(os.Stderr, "native: -offscreen expects WxH, e.g. 640x480")
+		w, h, err := parseSize(*offscreen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "native:", err)
 			os.Exit(1)
 		}
-		r, err := newRenderer(nil, *validate, *gpuIndex, true, w, h, *out)
+		path := *out
+		r, err := newRenderer(nil, *validate, *gpuIndex, true, w, h,
+			func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) })
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
 			os.Exit(1)
@@ -58,18 +63,38 @@ func main() {
 			fmt.Fprintln(os.Stderr, "native: offscreen draw:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("GPU: %s (%dx%d) wrote %s\n", r.gpuName, w, h, *out)
+		fmt.Printf("GPU: %s (%dx%d) wrote %s\n", r.gpuName, w, h, path)
 		return
 	}
 
-	window, err := newWindow("Mai Native Companion", int32(*width), int32(*height), !*hidden, int32(*x), int32(*y))
+	window, err := newWindow(windowConfig{
+		Title: "Mai Native Companion", Width: int32(*width), Height: int32(*height),
+		Visible: !*hidden, Layered: *overlay, X: int32(*x), Y: int32(*y),
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "native:", err)
 		os.Exit(1)
 	}
 	defer window.destroy()
 
-	r, err := newRenderer(window, *validate, *gpuIndex, false, 0, 0, "")
+	var r *renderer
+	if *overlay {
+		// Transparent overlay: Vulkan renders offscreen with an alpha-0 clear,
+		// the DIB-backed layered window composites it per pixel and passes
+		// clicks through where nothing was drawn.
+		dib, derr := newDIBSurface(int(*width), int(*height))
+		if derr != nil {
+			fmt.Fprintln(os.Stderr, "native:", derr)
+			os.Exit(1)
+		}
+		r, err = newRenderer(window, *validate, *gpuIndex, true, uint32(*width), uint32(*height),
+			withFrameStats(dib.present(window.HWnd, int32(*x), int32(*y))))
+		if err == nil {
+			r.clearColor = [4]float32{0, 0, 0, 0}
+		}
+	} else {
+		r, err = newRenderer(window, *validate, *gpuIndex, false, 0, 0, nil)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "native:", err)
 		os.Exit(1)
@@ -77,7 +102,7 @@ func main() {
 	r.verbose = *verbose
 	defer r.destroy()
 
-	fmt.Printf("GPU: %s (%dx%d, present mode %d)\n", r.gpuName, r.extent.Width, r.extent.Height, r.present)
+	fmt.Printf("GPU: %s (%dx%d)\n", r.gpuName, r.extent.Width, r.extent.Height)
 
 	start := time.Now()
 	count := 0
@@ -95,4 +120,37 @@ func main() {
 	}
 	_ = r.device.WaitIdle()
 	fmt.Printf("rendered %d frames in %.2fs\n", count, time.Since(start).Seconds())
+}
+
+func parseSize(s string) (uint32, uint32, error) {
+	var w, h uint32
+	if _, err := fmt.Sscanf(s, "%dx%d", &w, &h); err != nil || w == 0 || h == 0 {
+		return 0, 0, fmt.Errorf("-offscreen expects WxH, e.g. 640x480")
+	}
+	return w, h, nil
+}
+
+// withFrameStats logs the alpha distribution of the first presented frame.
+// A transparent overlay must be mostly alpha 0; an all-opaque frame means the
+// render path wrote the clear color with full alpha.
+func withFrameStats(present func(raw []byte, w, h uint32) error) func(raw []byte, w, h uint32) error {
+	first := true
+	return func(raw []byte, w, h uint32) error {
+		if first {
+			first = false
+			var zero, mid, opaque int
+			for i := 3; i < len(raw); i += 4 {
+				switch a := raw[i]; {
+				case a == 0:
+					zero++
+				case a == 255:
+					opaque++
+				default:
+					mid++
+				}
+			}
+			fmt.Printf("frame alpha: zero=%d mid=%d opaque=%d of %d pixels\n", zero, mid, opaque, len(raw)/4)
+		}
+		return present(raw, w, h)
+	}
 }

@@ -1,0 +1,122 @@
+//go:build windows
+
+// Layered-window presentation: Vulkan renders offscreen, the frame is copied
+// into a top-down 32-bit DIB section, and UpdateLayeredWindow composites it
+// with per-pixel alpha. Fully transparent pixels pass mouse input through to
+// the window below without WS_EX_TRANSPARENT, and no D3D interop is needed.
+package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	gdi32                = syscall.NewLazyDLL("gdi32.dll")
+	pCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
+	pCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
+	pSelectObject        = gdi32.NewProc("SelectObject")
+	pUpdateLayeredWindow = user32.NewProc("UpdateLayeredWindow")
+)
+
+const (
+	biRGB        = 0
+	dibRGBColors = 0
+	ulwAlpha     = 2
+	acSrcOver    = 0
+	acSrcAlpha   = 1
+)
+
+type bitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+type bitmapInfo struct {
+	Header bitmapInfoHeader
+	Colors [1]uint32
+}
+
+type sizeStruct struct{ Cx, Cy int32 }
+
+type blendFunction struct {
+	BlendOp             byte
+	BlendFlags          byte
+	SourceConstantAlpha byte
+	AlphaFormat         byte
+}
+
+// dibSurface owns the memory DC and DIB that back a layered window.
+type dibSurface struct {
+	hdc     uintptr
+	hBitmap uintptr
+	bits    unsafe.Pointer
+	width   int
+	height  int
+}
+
+func newDIBSurface(width, height int) (*dibSurface, error) {
+	bi := bitmapInfo{Header: bitmapInfoHeader{
+		Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		Width:       int32(width),
+		Height:      -int32(height), // negative = top-down rows, same order as Vulkan readback
+		Planes:      1,
+		BitCount:    32,
+		Compression: biRGB,
+	}}
+	var bits unsafe.Pointer
+	hBitmap, _, err := pCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if hBitmap == 0 || bits == nil {
+		return nil, fmt.Errorf("CreateDIBSection: %v", err)
+	}
+	hdc, _, err := pCreateCompatibleDC.Call(0)
+	if hdc == 0 {
+		return nil, fmt.Errorf("CreateCompatibleDC: %v", err)
+	}
+	if r, _, err := pSelectObject.Call(hdc, hBitmap); r == 0 {
+		return nil, fmt.Errorf("SelectObject: %v", err)
+	}
+	return &dibSurface{hdc: hdc, hBitmap: hBitmap, bits: bits, width: width, height: height}, nil
+}
+
+// present converts BGRA (straight alpha, top-down) into the premultiplied
+// alpha the layered window expects and pushes it to hwnd at (x, y).
+func (d *dibSurface) present(hwnd uintptr, x, y int32) func(raw []byte, w, h uint32) error {
+	return func(raw []byte, w, h uint32) error {
+		if int(w) != d.width || int(h) != d.height {
+			return fmt.Errorf("present size %dx%d does not match DIB %dx%d", w, h, d.width, d.height)
+		}
+		dst := unsafe.Slice((*byte)(d.bits), len(raw))
+		for i := 0; i+3 < len(raw); i += 4 {
+			a := uint32(raw[i+3])
+			dst[i+0] = uint8(uint32(raw[i+0]) * a / 255)
+			dst[i+1] = uint8(uint32(raw[i+1]) * a / 255)
+			dst[i+2] = uint8(uint32(raw[i+2]) * a / 255)
+			dst[i+3] = raw[i+3]
+		}
+		ptDst := point{X: x, Y: y}
+		size := sizeStruct{Cx: int32(w), Cy: int32(h)}
+		ptSrc := point{}
+		blend := blendFunction{BlendOp: acSrcOver, SourceConstantAlpha: 255, AlphaFormat: acSrcAlpha}
+		r, _, err := pUpdateLayeredWindow.Call(
+			hwnd, 0,
+			uintptr(unsafe.Pointer(&ptDst)), uintptr(unsafe.Pointer(&size)),
+			d.hdc, uintptr(unsafe.Pointer(&ptSrc)),
+			0, uintptr(unsafe.Pointer(&blend)), ulwAlpha,
+		)
+		if r == 0 {
+			return fmt.Errorf("UpdateLayeredWindow: %v", err)
+		}
+		return nil
+	}
+}

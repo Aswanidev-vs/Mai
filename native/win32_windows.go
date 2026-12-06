@@ -35,9 +35,14 @@ var (
 
 const (
 	wsOverlappedWindow = 0x00CF0000
+	wsPopup            = 0x80000000
 	wsVisible          = 0x10000000
 	wsExTopmost        = 0x00000008
+	wsExToolWindow     = 0x00000080
+	wsExLayered        = 0x00080000
+	wsExNoActivate     = 0x08000000
 	swShow             = 5
+	swShowNoActivate   = 4
 	swHide             = 0
 	pmRemove           = 0x0001
 	cwUseDefault       = 0x80000000
@@ -111,7 +116,16 @@ var (
 	className  = "MaiNativeCompanion"
 )
 
-func newWindow(title string, width, height int32, visible bool, x, y int32) (*nativeWindow, error) {
+// windowConfig describes the Win32 window to create.
+type windowConfig struct {
+	Title         string
+	Width, Height int32
+	Visible       bool
+	Layered       bool // transparent overlay: WS_POPUP + WS_EX_LAYERED/TOOLWINDOW/NOACTIVATE
+	X, Y          int32
+}
+
+func newWindow(cfg windowConfig) (*nativeWindow, error) {
 	hInstance, _, _ := pGetModuleHandleW.Call(0)
 	cursor, _, _ := pLoadCursorW.Call(0, 32512) // IDC_ARROW
 
@@ -127,24 +141,34 @@ func newWindow(title string, width, height int32, visible bool, x, y int32) (*na
 		return nil, fmt.Errorf("RegisterClassExW: %v", err)
 	}
 
-	// Size the outer window so the client area is width x height.
-	wr := rect{0, 0, width, height}
-	pAdjustWindowRect.Call(uintptr(unsafe.Pointer(&wr)), wsOverlappedWindow, 0)
 	style := uintptr(wsOverlappedWindow)
-	if visible {
+	exStyle := uintptr(wsExTopmost)
+	outerW, outerH := cfg.Width, cfg.Height
+	if cfg.Layered {
+		// A layered popup has no frame: UpdateLayeredWindow owns its position
+		// and size, and WS_EX_NOACTIVATE keeps Mai from stealing focus.
+		style = wsPopup
+		exStyle |= wsExLayered | wsExToolWindow | wsExNoActivate
+	} else {
+		// Size the outer window so the client area is width x height.
+		wr := rect{0, 0, cfg.Width, cfg.Height}
+		pAdjustWindowRect.Call(uintptr(unsafe.Pointer(&wr)), wsOverlappedWindow, 0)
+		outerW, outerH = wr.Right-wr.Left, wr.Bottom-wr.Top
+	}
+	if cfg.Visible {
 		style |= wsVisible
 	}
 	px, py := uintptr(cwUseDefault), uintptr(cwUseDefault)
-	if x >= 0 {
-		px = uintptr(x)
+	if cfg.X >= 0 {
+		px = uintptr(cfg.X)
 	}
-	if y >= 0 {
-		py = uintptr(y)
+	if cfg.Y >= 0 {
+		py = uintptr(cfg.Y)
 	}
 	hwnd, _, err := pCreateWindowExW.Call(
-		wsExTopmost, uintptr(unsafe.Pointer(utf16Ptr(className))), uintptr(unsafe.Pointer(utf16Ptr(title))),
+		exStyle, uintptr(unsafe.Pointer(utf16Ptr(className))), uintptr(unsafe.Pointer(utf16Ptr(cfg.Title))),
 		style, px, py,
-		uintptr(wr.Right-wr.Left), uintptr(wr.Bottom-wr.Top),
+		uintptr(outerW), uintptr(outerH),
 		0, 0, hInstance, 0,
 	)
 	if hwnd == 0 {
@@ -152,14 +176,19 @@ func newWindow(title string, width, height int32, visible bool, x, y int32) (*na
 	}
 	w := &nativeWindow{
 		HWnd:    hwnd,
-		Width:   width,
-		Height:  height,
+		Width:   cfg.Width,
+		Height:  cfg.Height,
 		Running: true,
 	}
 	theWindow = w
-	if visible {
-		pShowWindow.Call(hwnd, swShow)
-		pUpdateWindow.Call(hwnd)
+	if cfg.Visible {
+		if cfg.Layered {
+			// UpdateLayeredWindow supplies the content; show without focus.
+			pShowWindow.Call(hwnd, swShowNoActivate)
+		} else {
+			pShowWindow.Call(hwnd, swShow)
+			pUpdateWindow.Call(hwnd)
+		}
 	}
 	return w, nil
 }
