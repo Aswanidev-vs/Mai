@@ -110,6 +110,7 @@ func (h *Hub) handleInteraction(client *Client, msg WSMessage) {
 			},
 		})
 	}
+	log.Printf("[WS] Interaction from %s: kind=%s part=%s", client.id, params.Kind, params.Part)
 	if msg.ID != "" {
 		h.sendResult(client, msg.ID, json.RawMessage(`{"ok":true}`))
 	}

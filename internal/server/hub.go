@@ -426,12 +426,14 @@ func (c *Client) writePump() {
 				messageType = websocket.BinaryMessage
 			}
 			if err := c.conn.WriteMessage(messageType, message.data); err != nil {
+				log.Printf("[WS] Write error to %s (len=%d, binary=%v): %v", c.id, len(message.data), message.binary, err)
 				return
 			}
 
 		case <-ticker.C:
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("[WS] Ping error to %s: %v", c.id, err)
 				return
 			}
 		}
