@@ -30,6 +30,7 @@ type gltfDoc struct {
 	Images      []gltfImage                `json:"images"`
 	Nodes       []gltfNode                 `json:"nodes"`
 	Skins       []gltfSkin                 `json:"skins"`
+	Animations  []gltfAnimation            `json:"animations"`
 	Extensions  map[string]json.RawMessage `json:"extensions"`
 }
 
@@ -58,13 +59,15 @@ type gltfAccessor struct {
 type gltfMesh struct {
 	Name       string          `json:"name"`
 	Primitives []gltfPrimitive `json:"primitives"`
+	Weights    []float32       `json:"weights"`
 }
 
 type gltfPrimitive struct {
-	Attributes map[string]int `json:"attributes"`
-	Indices    *int           `json:"indices"`
-	Material   *int           `json:"material"`
-	Mode       *int           `json:"mode"`
+	Attributes map[string]int   `json:"attributes"`
+	Indices    *int             `json:"indices"`
+	Material   *int             `json:"material"`
+	Mode       *int             `json:"mode"`
+	Targets    []map[string]int `json:"targets"`
 }
 
 type gltfMaterial struct {

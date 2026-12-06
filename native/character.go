@@ -54,6 +54,19 @@ type characterMesh struct {
 	Material int
 }
 
+// nodeTRS is one node's local transform.
+type nodeTRS struct {
+	Translation [3]float32
+	Rotation    [4]float32
+	Scale       [3]float32
+}
+
+// characterNode is the hierarchy the per-frame pose evaluation walks.
+type characterNode struct {
+	Children []int
+	Rest     nodeTRS
+}
+
 // characterData is the renderer-ready form of one VRM model: geometry,
 // materials, decoded textures, the current joint palette and world bounds.
 type characterData struct {
@@ -64,7 +77,83 @@ type characterData struct {
 	BoundsMin     [3]float32
 	BoundsMax     [3]float32
 	Hitboxes      []capsule
+	HitboxDefs    []hitboxDef
 	HeadJoint     int // palette index of the head joint, -1 if unknown
+
+	// Skeleton state for per-frame posing.
+	Nodes        []characterNode
+	Parents      []int32
+	Local        []nodeTRS // current pose; starts at the rest pose
+	Humanoid     map[string]int
+	PaletteNodes []int  // palette index -> node index
+	InverseBind  []mat4 // per palette entry
+	Global       []mat4 // scratch: world matrix per node
+}
+
+// hitboxDef is a capsule definition tied to two humanoid bones, so the
+// capsules can be rebuilt from the posed skeleton every frame.
+type hitboxDef struct {
+	Part   bodyPart
+	BoneA  string
+	BoneB  string
+	Radius float32
+}
+
+// updateHitboxes rebuilds the interaction capsules from the current global node
+// transforms: hitboxes always match the rendered pose, not a stale rest pose.
+func (d *characterData) updateHitboxes() {
+	if len(d.HitboxDefs) == 0 {
+		return
+	}
+	d.Hitboxes = d.Hitboxes[:0]
+	for _, def := range d.HitboxDefs {
+		na, okA := d.Humanoid[def.BoneA]
+		nb, okB := d.Humanoid[def.BoneB]
+		if !okA || !okB || na >= len(d.Global) || nb >= len(d.Global) {
+			continue
+		}
+		a, b := d.Global[na], d.Global[nb]
+		d.Hitboxes = append(d.Hitboxes, capsule{
+			Part:   def.Part,
+			A:      [3]float32{a[12], a[13], a[14]},
+			B:      [3]float32{b[12], b[13], b[14]},
+			Radius: def.Radius,
+		})
+	}
+}
+
+// updateJointMatrices evaluates the node hierarchy from the current local
+// pose and rebuilds the joint palette (jointMatrix = global x inverseBind).
+// Animation and spring bones write into Local before this runs.
+func (d *characterData) updateJointMatrices() {
+	for i := range d.Global {
+		d.Global[i] = identity4()
+	}
+	var walk func(idx int, parent mat4)
+	walk = func(idx int, parent mat4) {
+		if idx < 0 || idx >= len(d.Nodes) {
+			return
+		}
+		l := d.Local[idx]
+		local := mul4(translation4(l.Translation[0], l.Translation[1], l.Translation[2]),
+			mul4(quaternion4(l.Rotation), scale4(l.Scale[0], l.Scale[1], l.Scale[2])))
+		g := mul4(parent, local)
+		d.Global[idx] = g
+		for _, child := range d.Nodes[idx].Children {
+			walk(child, g)
+		}
+	}
+	for i := range d.Nodes {
+		if d.Parents[i] < 0 {
+			walk(i, identity4())
+		}
+	}
+	for i, node := range d.PaletteNodes {
+		if node >= 0 && node < len(d.Global) {
+			d.JointMatrices[i] = mul4(d.Global[node], d.InverseBind[i])
+		}
+	}
+	d.updateHitboxes()
 }
 
 // materialPush matches the push constant block in shaders/vrm.frag.

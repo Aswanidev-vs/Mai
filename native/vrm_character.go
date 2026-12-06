@@ -64,11 +64,33 @@ func loadCharacter(path string) (*characterData, error) {
 		data.Materials = append(data.Materials, cm)
 	}
 
+	// Skeleton hierarchy for per-frame posing. Local starts at the rest pose;
+	// animation and spring bones will mutate it before updateJointMatrices.
+	data.Nodes = make([]characterNode, len(doc.Nodes))
+	data.Parents = make([]int32, len(doc.Nodes))
+	data.Local = make([]nodeTRS, len(doc.Nodes))
+	data.Global = make([]mat4, len(doc.Nodes))
+	for i := range data.Parents {
+		data.Parents[i] = -1
+	}
+	for i, n := range doc.Nodes {
+		data.Nodes[i].Children = n.Children
+		data.Nodes[i].Rest = nodeTRS{Translation: n.Translation, Rotation: n.Rotation, Scale: n.Scale}
+		data.Local[i] = data.Nodes[i].Rest
+		for _, child := range n.Children {
+			if child >= 0 && child < len(data.Parents) {
+				data.Parents[child] = int32(i)
+			}
+		}
+	}
+	if doc.VRM != nil {
+		data.Humanoid = doc.VRM.HumanoidBones
+	}
+
 	// Joint palette. Each skin has its own joint list, but they usually share
 	// the same skeleton; dedupe by node so the palette fits the shader's
 	// fixed array. Per-skin joint orders are kept as index maps so mesh
 	// vertices can be rebased into the shared palette.
-	globals := globalTransforms(doc)
 	paletteIndex := map[int]int{}
 	skinMaps := make([][]uint16, len(doc.Skins))
 	for s, skin := range doc.Skins {
@@ -76,7 +98,7 @@ func loadCharacter(path string) (*characterData, error) {
 		for j, node := range skin.Joints {
 			idx, ok := paletteIndex[node]
 			if !ok {
-				idx = len(data.JointMatrices)
+				idx = len(data.PaletteNodes)
 				paletteIndex[node] = idx
 				var ib mat4
 				if len(skin.InverseBind) >= (j+1)*16 {
@@ -84,14 +106,17 @@ func loadCharacter(path string) (*characterData, error) {
 				} else {
 					ib = identity4()
 				}
-				data.JointMatrices = append(data.JointMatrices, mul4(globals[node], ib))
+				data.PaletteNodes = append(data.PaletteNodes, node)
+				data.InverseBind = append(data.InverseBind, ib)
+				data.JointMatrices = append(data.JointMatrices, identity4())
 			}
 			skinMaps[s][j] = uint16(idx)
 		}
 	}
-	if len(data.JointMatrices) > maxJoints {
-		return nil, fmt.Errorf("model needs %d joints, shader palette holds %d", len(data.JointMatrices), maxJoints)
+	if len(data.PaletteNodes) > maxJoints {
+		return nil, fmt.Errorf("model needs %d joints, shader palette holds %d", len(data.PaletteNodes), maxJoints)
 	}
+	data.updateJointMatrices()
 
 	// Geometry: interleave the attributes the skinned shader consumes. A mesh
 	// is skinned by the skin of the node that references it.
@@ -151,7 +176,8 @@ func loadCharacter(path string) (*characterData, error) {
 	if height <= 0 {
 		height = 1.5
 	}
-	data.Hitboxes = buildHitboxes(doc, globals, height)
+	data.HitboxDefs = buildHitboxes(doc, height)
+	data.updateHitboxes()
 	if doc.VRM != nil {
 		if head, ok := doc.VRM.HumanoidBones["head"]; ok {
 			// Palette index of the head joint, for procedural head reactions.
@@ -234,30 +260,24 @@ func decodeTexture(raw []byte) (characterTexture, error) {
 	return characterTexture{Width: uint32(b.Dx()), Height: uint32(b.Dy()), RGBA: rgba.Pix}, nil
 }
 
-// buildHitboxes derives interaction capsules from the humanoid bones in their
-// rest pose. Radii are fractions of the model height so they scale with the
-// avatar. When animation lands (Phase 5) these must be recomputed from the
-// posed skeleton every frame to stay in sync with the visible geometry.
-func buildHitboxes(doc *vrm.Document, globals []mat4, height float32) []capsule {
+// buildHitboxes derives interaction capsule definitions from the humanoid
+// bones. Radii are fractions of the model height so they scale with the avatar.
+// The capsules themselves are rebuilt from the posed skeleton every frame by
+// characterData.updateHitboxes.
+func buildHitboxes(doc *vrm.Document, height float32) []hitboxDef {
 	if doc.VRM == nil || len(doc.VRM.HumanoidBones) == 0 {
 		return nil
 	}
-	bone := func(name string) ([3]float32, bool) {
-		idx, ok := doc.VRM.HumanoidBones[name]
-		if !ok || idx < 0 || idx >= len(globals) {
-			return [3]float32{}, false
-		}
-		m := globals[idx]
-		return [3]float32{m[12], m[13], m[14]}, true
+	has := func(name string) bool {
+		_, ok := doc.VRM.HumanoidBones[name]
+		return ok
 	}
-	var out []capsule
+	var out []hitboxDef
 	seg := func(a, b string, part bodyPart, radius float32) {
-		pa, oka := bone(a)
-		pb, okb := bone(b)
-		if !oka || !okb {
+		if !has(a) || !has(b) {
 			return
 		}
-		out = append(out, capsule{Part: part, A: pa, B: pb, Radius: radius * height})
+		out = append(out, hitboxDef{Part: part, BoneA: a, BoneB: b, Radius: radius * height})
 	}
 
 	// Head/face/hair intentionally share one capsule: a pat anywhere on the
@@ -275,30 +295,13 @@ func buildHitboxes(doc *vrm.Document, globals []mat4, height float32) []capsule 
 	return out
 }
 
-// globalTransforms walks the node forest and returns each node's world matrix.
-func globalTransforms(doc *vrm.Document) []mat4 {
-	globals := make([]mat4, len(doc.Nodes))
-	visited := make([]bool, len(doc.Nodes))
-	var walk func(idx int, parent mat4)
-	walk = func(idx int, parent mat4) {
-		if idx < 0 || idx >= len(doc.Nodes) || visited[idx] {
-			return
-		}
-		visited[idx] = true
-		n := doc.Nodes[idx]
-		local := mul4(translation4(n.Translation[0], n.Translation[1], n.Translation[2]),
-			mul4(quaternion4(n.Rotation),
-				scale4(n.Scale[0], n.Scale[1], n.Scale[2])))
-		global := mul4(parent, local)
-		globals[idx] = global
-		for _, child := range n.Children {
-			walk(child, global)
-		}
+// hipsHeight is the rest-pose world height of the hips, used to scale
+// retargeted animation translations between skeletons.
+func (d *characterData) hipsHeight() float32 {
+	if n, ok := d.Humanoid["hips"]; ok && n >= 0 && n < len(d.Global) {
+		return d.Global[n][13]
 	}
-	for i := range doc.Nodes {
-		walk(i, identity4())
-	}
-	return globals
+	return 0
 }
 
 func quaternion4(q [4]float32) mat4 {

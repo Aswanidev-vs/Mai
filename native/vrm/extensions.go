@@ -11,9 +11,19 @@ var thumbBoneRenames = map[string]string{
 	"rightThumbIntermediate": "rightThumbProximal",
 }
 
-// decodeVRMExtensions dispatches on the VRM extension present at the root.
-// VRMC_springBone and other extensions are left untouched in Document.Extensions.
+// decodeVRMExtensions dispatches on the VRM extensions present at the root.
+// Unknown extensions are left untouched in Document.Extensions.
 func decodeVRMExtensions(g *gltfDoc, doc *Document) error {
+	if raw, ok := g.Extensions["VRMC_vrm_animation"]; ok {
+		if err := parseVRMAnimation(raw, g, doc); err != nil {
+			return err
+		}
+	}
+	if raw, ok := g.Extensions["VRMC_springBone"]; ok {
+		if err := parseSpringBone1(raw, g, doc); err != nil {
+			return err
+		}
+	}
 	if raw, ok := g.Extensions["VRMC_vrm"]; ok {
 		return parseVRM1(raw, g, doc)
 	}

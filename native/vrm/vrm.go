@@ -22,14 +22,26 @@ type Document struct {
 	Images     []Image
 	Nodes      []Node
 	Skins      []Skin
+	Animations []Animation
 	Extensions map[string]json.RawMessage // root-level extensions
 	VRM        *VRMInfo
+
+	// AnimationHumanoid maps VRM humanoid bone names to node indices for the
+	// animation clip (VRMC_vrm_animation, used by .vrma files). It is nil when
+	// the file has no such extension.
+	AnimationHumanoid map[string]int
+
+	// SpringBones and SpringColliderGroups are normalized from
+	// VRMC_springBone (VRM 1.0) or secondaryAnimation (VRM 0.x).
+	SpringBones          []SpringBone
+	SpringColliderGroups []SpringColliderGroup
 }
 
 // Mesh is one glTF mesh with its primitives.
 type Mesh struct {
 	Name       string
 	Primitives []Primitive
+	Weights    []float32 // glTF mesh.weights morph target defaults
 }
 
 // Primitive is one drawable primitive. Attribute slices are flat and
@@ -40,9 +52,18 @@ type Primitive struct {
 	Normals   []float32 // vec3
 	UVs       []float32 // vec2
 	Indices   []uint32
-	Joints    []uint16  // JOINTS_0, vec4 per vertex
-	Weights   []float32 // WEIGHTS_0, vec4 per vertex
-	Material  int       // index into Materials, -1 if none
+	Joints    []uint16      // JOINTS_0, vec4 per vertex
+	Weights   []float32     // WEIGHTS_0, vec4 per vertex
+	Material  int           // index into Materials, -1 if none
+	Targets   []MorphTarget // morph targets, in glTF target order
+}
+
+// MorphTarget is one glTF morph target: per-vertex deltas for the attributes
+// this package consumes. Slices are nil when the target does not define the
+// attribute.
+type MorphTarget struct {
+	Positions []float32 // vec3 deltas per vertex
+	Normals   []float32 // vec3 deltas per vertex
 }
 
 // Material is a glTF material plus MToon parameters when present.
@@ -104,7 +125,22 @@ type Skin struct {
 type VRMInfo struct {
 	Version       string // "0" or "1"
 	Title         string
-	HumanoidBones map[string]int // VRM 1.0 bone name -> node index
+	HumanoidBones map[string]int        // VRM 1.0 bone name -> node index
+	Expressions   map[string]Expression // VRM 1.0 expression name -> expression
+}
+
+// Expression is one facial expression, normalized across VRM versions.
+type Expression struct {
+	Name             string
+	MorphTargetBinds []ExpressionBind
+	IsBinary         bool
+}
+
+// ExpressionBind drives one morph target on a mesh node.
+type ExpressionBind struct {
+	Node   int // mesh node index
+	Index  int // morph target index
+	Weight float32
 }
 
 // Load reads a .vrm (GLB) file. Plain .gltf JSON files with data: or external
@@ -143,6 +179,9 @@ func Load(path string) (*Document, error) {
 		return nil, fmt.Errorf("vrm: %s: %w", path, err)
 	}
 	if err := decodeSkins(&g, buffers, doc); err != nil {
+		return nil, fmt.Errorf("vrm: %s: %w", path, err)
+	}
+	if err := decodeAnimations(&g, buffers, doc); err != nil {
 		return nil, fmt.Errorf("vrm: %s: %w", path, err)
 	}
 	if err := decodeVRMExtensions(&g, doc); err != nil {
@@ -265,6 +304,9 @@ func decodeMeshes(g *gltfDoc, buffers [][]byte, doc *Document) error {
 	doc.Meshes = make([]Mesh, len(g.Meshes))
 	for mi, m := range g.Meshes {
 		mesh := Mesh{Name: m.Name, Primitives: make([]Primitive, len(m.Primitives))}
+		if len(m.Weights) > 0 {
+			mesh.Weights = append([]float32(nil), m.Weights...)
+		}
 		for pi, p := range m.Primitives {
 			prim, err := decodePrimitive(g, buffers, p)
 			if err != nil {
@@ -348,6 +390,35 @@ func decodePrimitive(g *gltfDoc, buffers [][]byte, p gltfPrimitive) (Primitive, 
 		if prim.Indices, err = a.indices(); err != nil {
 			return prim, fmt.Errorf("indices: %w", err)
 		}
+	}
+	readTarget := func(ti int, target map[string]int, name string) ([]float32, error) {
+		idx, ok := target[name]
+		if !ok {
+			return nil, nil
+		}
+		a, err := newAccessor(g, buffers, idx)
+		if err != nil {
+			return nil, fmt.Errorf("targets[%d].%s: %w", ti, name, err)
+		}
+		vals, err := a.floats(3)
+		if err != nil {
+			return nil, fmt.Errorf("targets[%d].%s: %w", ti, name, err)
+		}
+		if err := checkCount(fmt.Sprintf("targets[%d].%s", ti, name), a.count); err != nil {
+			return nil, err
+		}
+		return vals, nil
+	}
+	for ti, target := range p.Targets {
+		mt := MorphTarget{}
+		var err error
+		if mt.Positions, err = readTarget(ti, target, "POSITION"); err != nil {
+			return prim, err
+		}
+		if mt.Normals, err = readTarget(ti, target, "NORMAL"); err != nil {
+			return prim, err
+		}
+		prim.Targets = append(prim.Targets, mt)
 	}
 	return prim, nil
 }

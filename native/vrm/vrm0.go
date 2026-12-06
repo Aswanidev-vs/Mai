@@ -3,6 +3,7 @@ package vrm
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // VRM 0.x (legacy "VRM" root extension) subset.
@@ -15,6 +16,21 @@ type vrm0Extension struct {
 		HumanBones []vrm0Bone `json:"humanBones"`
 	} `json:"humanoid"`
 	MaterialProperties []vrm0Material `json:"materialProperties"`
+	BlendShapeMaster   struct {
+		BlendShapeGroups []vrm0BlendShapeGroup `json:"blendShapeGroups"`
+	} `json:"blendShapeMaster"`
+	SecondaryAnimation vrm0SecondaryAnimation `json:"secondaryAnimation"`
+}
+
+type vrm0BlendShapeGroup struct {
+	Name       string `json:"name"`
+	PresetName string `json:"presetName"`
+	IsBinary   bool   `json:"isBinary"`
+	Binds      []struct {
+		Mesh   int      `json:"mesh"`
+		Index  int      `json:"index"`
+		Weight *float32 `json:"weight"`
+	} `json:"binds"`
 }
 
 type vrm0Bone struct {
@@ -58,10 +74,104 @@ func parseVRM0(raw json.RawMessage, g *gltfDoc, doc *Document) error {
 		}
 		info.HumanoidBones[name] = bone.Node
 	}
+	if err := parseVRM0Expressions(ext.BlendShapeMaster.BlendShapeGroups, g, doc, info); err != nil {
+		return err
+	}
 	doc.VRM = info
 
 	for i := 0; i < len(ext.MaterialProperties) && i < len(doc.Materials); i++ {
 		applyVRM0Material(&doc.Materials[i], ext.MaterialProperties[i], len(doc.Textures))
+	}
+	return parseVRM0Secondary(ext.SecondaryAnimation, g, doc)
+}
+
+// vrm0ExpressionRenames maps VRM 0.x blend shape presetName values (compared
+// lowercased) to the VRM 1.0 expression vocabulary:
+//
+//	A -> aa, I -> ih, U -> ou, E -> ee, O -> oh,
+//	Blink -> blink, Blink_L -> blinkLeft, Blink_R -> blinkRight,
+//	Joy -> happy, Angry -> angry, Sorrow -> sad, Fun -> relaxed,
+//	LookUp -> lookUp, LookDown -> lookDown,
+//	LookLeft -> lookLeft, LookRight -> lookRight,
+//	Neutral -> neutral.
+//
+// "unknown" (used by VRM 0.x for custom groups) and unrecognized preset names
+// fall back to the lowercased group name / preset name, so custom expressions
+// keep distinct keys.
+var vrm0ExpressionRenames = map[string]string{
+	"a":         "aa",
+	"i":         "ih",
+	"u":         "ou",
+	"e":         "ee",
+	"o":         "oh",
+	"blink":     "blink",
+	"blink_l":   "blinkLeft",
+	"blink_r":   "blinkRight",
+	"joy":       "happy",
+	"angry":     "angry",
+	"sorrow":    "sad",
+	"fun":       "relaxed",
+	"lookup":    "lookUp",
+	"lookdown":  "lookDown",
+	"lookleft":  "lookLeft",
+	"lookright": "lookRight",
+	"neutral":   "neutral",
+}
+
+// vrm0ExpressionName returns the normalized expression key of a 0.x group.
+func vrm0ExpressionName(presetName, groupName string) string {
+	key := strings.ToLower(presetName)
+	if key == "" || key == "unknown" {
+		return strings.ToLower(groupName)
+	}
+	if mapped, ok := vrm0ExpressionRenames[key]; ok {
+		return mapped
+	}
+	return key
+}
+
+// parseVRM0Expressions maps 0.x blend shape groups onto VRM 1.0 expression
+// names. A bind's mesh index is resolved to the first node that instantiates
+// that mesh, because ExpressionBind.Node is a node index in VRM 1.0.
+func parseVRM0Expressions(groups []vrm0BlendShapeGroup, g *gltfDoc, doc *Document, info *VRMInfo) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	info.Expressions = make(map[string]Expression, len(groups))
+	for gi, grp := range groups {
+		name := vrm0ExpressionName(grp.PresetName, grp.Name)
+		if name == "" {
+			continue
+		}
+		expr := Expression{Name: name, IsBinary: grp.IsBinary}
+		for bi, b := range grp.Binds {
+			what := fmt.Sprintf("VRM: blendShapeGroup %d (%q) bind %d", gi, grp.Name, bi)
+			if b.Mesh < 0 || b.Mesh >= len(g.Meshes) {
+				return fmt.Errorf("%s: mesh %d out of range (%d meshes)", what, b.Mesh, len(g.Meshes))
+			}
+			node := -1
+			for ni, n := range g.Nodes {
+				if n.Mesh != nil && *n.Mesh == b.Mesh {
+					node = ni
+					break
+				}
+			}
+			if node < 0 {
+				return fmt.Errorf("%s: mesh %d is not referenced by any node", what, b.Mesh)
+			}
+			if b.Index < 0 {
+				return fmt.Errorf("%s: negative morph target index %d", what, b.Index)
+			}
+			if n := morphTargetCount(doc.Meshes[b.Mesh]); b.Index >= n {
+				return fmt.Errorf("%s: morph target index %d out of range (mesh %d has %d targets)", what, b.Index, b.Mesh, n)
+			}
+			w := float32(1)
+			if b.Weight != nil {
+				w = *b.Weight
+			}
+			expr.MorphTargetBinds = append(expr.MorphTargetBinds, ExpressionBind{Node: node, Index: b.Index, Weight: w})
+		}
+		info.Expressions[name] = expr
 	}
 	return nil
 }

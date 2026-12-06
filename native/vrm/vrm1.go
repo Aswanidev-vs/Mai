@@ -3,6 +3,7 @@ package vrm
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 )
 
 // VRM 1.0 (VRMC_vrm) extension subset.
@@ -17,6 +18,19 @@ type vrm1Extension struct {
 			Node int `json:"node"`
 		} `json:"humanBones"`
 	} `json:"humanoid"`
+	Expressions struct {
+		Preset map[string]vrm1Expression `json:"preset"`
+		Custom map[string]vrm1Expression `json:"custom"`
+	} `json:"expressions"`
+}
+
+type vrm1Expression struct {
+	MorphTargetBinds []struct {
+		Node   int      `json:"node"`
+		Index  int      `json:"index"`
+		Weight *float32 `json:"weight"`
+	} `json:"morphTargetBinds"`
+	IsBinary bool `json:"isBinary"`
 }
 
 func parseVRM1(raw json.RawMessage, g *gltfDoc, doc *Document) error {
@@ -50,6 +64,9 @@ func parseVRM1(raw json.RawMessage, g *gltfDoc, doc *Document) error {
 		}
 		info.HumanoidBones[normalized] = bone.Node
 	}
+	if err := parseVRM1Expressions(ext.Expressions.Preset, ext.Expressions.Custom, g, doc, info); err != nil {
+		return err
+	}
 	doc.VRM = info
 
 	for i := range doc.Materials {
@@ -67,6 +84,70 @@ func parseVRM1(raw json.RawMessage, g *gltfDoc, doc *Document) error {
 		doc.Materials[i].MToon = mtoon
 	}
 	return nil
+}
+
+// morphTargetCount is the largest morph target list of any primitive in m.
+func morphTargetCount(m Mesh) int {
+	n := 0
+	for _, p := range m.Primitives {
+		if len(p.Targets) > n {
+			n = len(p.Targets)
+		}
+	}
+	return n
+}
+
+// parseVRM1Expressions decodes VRMC_vrm preset and custom expressions. A
+// custom expression with the same name as a preset overrides it.
+func parseVRM1Expressions(preset, custom map[string]vrm1Expression, g *gltfDoc, doc *Document, info *VRMInfo) error {
+	if len(preset)+len(custom) == 0 {
+		return nil
+	}
+	info.Expressions = make(map[string]Expression, len(preset)+len(custom))
+	add := func(name string, e vrm1Expression) error {
+		expr := Expression{Name: name, IsBinary: e.IsBinary}
+		for bi, b := range e.MorphTargetBinds {
+			what := fmt.Sprintf("VRMC_vrm: expression %q morphTargetBinds[%d]", name, bi)
+			if err := checkNodeIndex(g, b.Node, what); err != nil {
+				return err
+			}
+			if b.Index < 0 {
+				return fmt.Errorf("%s: negative morph target index %d", what, b.Index)
+			}
+			if mesh := doc.Nodes[b.Node].Mesh; mesh >= 0 {
+				if n := morphTargetCount(doc.Meshes[mesh]); b.Index >= n {
+					return fmt.Errorf("%s: morph target index %d out of range (mesh %d has %d targets)", what, b.Index, mesh, n)
+				}
+			}
+			w := float32(1)
+			if b.Weight != nil {
+				w = *b.Weight
+			}
+			expr.MorphTargetBinds = append(expr.MorphTargetBinds, ExpressionBind{Node: b.Node, Index: b.Index, Weight: w})
+		}
+		info.Expressions[name] = expr
+		return nil
+	}
+	for _, name := range sortedExpressionNames(preset) {
+		if err := add(name, preset[name]); err != nil {
+			return err
+		}
+	}
+	for _, name := range sortedExpressionNames(custom) {
+		if err := add(name, custom[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sortedExpressionNames(m map[string]vrm1Expression) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // MToon 1.0 extension subset. Defaults follow the VRMC_materials_mtoon schema.

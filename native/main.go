@@ -17,6 +17,8 @@ import (
 	"os"
 	"runtime"
 	"time"
+
+	"github.com/user/mai/native/vrm"
 )
 
 func main() {
@@ -36,6 +38,8 @@ func main() {
 	out := flag.String("out", "native_frame.png", "PNG path for -offscreen")
 	overlay := flag.Bool("overlay", false, "transparent click-through layered overlay instead of an opaque window")
 	vrmPath := flag.String("vrm", "", "render this VRM model instead of the demo cube")
+	vrmaPath := flag.String("vrma", "", "play this VRMA animation as the looping idle motion")
+	seek := flag.Float64("seek", 0, "start the idle animation at this time (seconds)")
 	prim := flag.Int("prim", -1, "debug: draw only this primitive of the model")
 	selftest := flag.Bool("selftest", false, "run the synthetic-input interaction self-test and exit")
 	flag.Parse()
@@ -43,11 +47,32 @@ func main() {
 	debugCharacter = *verbose
 
 	var char *characterData
+	var idleClip *animationClip
 	if *vrmPath != "" {
 		var err error
 		if char, err = loadCharacter(*vrmPath); err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
 			os.Exit(1)
+		}
+	}
+	if *vrmaPath != "" {
+		if char == nil {
+			fmt.Fprintln(os.Stderr, "native: -vrma needs a model (-vrm)")
+			os.Exit(1)
+		}
+		animDoc, err := vrm.Load(*vrmaPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "native:", err)
+			os.Exit(1)
+		}
+		clips := clipsFromVRMA(animDoc, char.hipsHeight())
+		if len(clips) == 0 {
+			fmt.Fprintln(os.Stderr, "native: no retargetable animation in", *vrmaPath)
+			os.Exit(1)
+		}
+		idleClip = &clips[0]
+		if debugCharacter {
+			fmt.Printf("[ANIM] %s: %d channels, %.2fs\n", idleClip.Name, len(idleClip.Channels), idleClip.Duration)
 		}
 	}
 
@@ -69,7 +94,7 @@ func main() {
 		r, err := newRenderer(rendererOptions{
 			validate: *validate, gpuIndex: *gpuIndex, offscreen: true, width: w, height: h,
 			present:   func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) },
-			character: char,
+			character: char, idle: idleClip, seek: float32(*seek),
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
@@ -108,14 +133,14 @@ func main() {
 			window: window, validate: *validate, gpuIndex: *gpuIndex,
 			offscreen: true, width: uint32(*width), height: uint32(*height),
 			present:   withFrameStats(dib.present(window.HWnd, int32(*x), int32(*y))),
-			character: char,
+			character: char, idle: idleClip, seek: float32(*seek),
 		})
 		if err == nil {
 			r.clearColor = [4]float32{0, 0, 0, 0}
 		}
 	} else {
 		r, err = newRenderer(rendererOptions{
-			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char,
+			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, seek: float32(*seek),
 		})
 	}
 	if err != nil {

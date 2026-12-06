@@ -102,6 +102,10 @@ type renderer struct {
 	events    chan interactionEvent
 	interact  interactionState
 	lastFrame time.Time
+
+	// Animation (Phase 5).
+	idle    playbackState
+	actions []playbackState
 }
 
 // rendererOptions configures one renderer instance.
@@ -114,6 +118,8 @@ type rendererOptions struct {
 	height    uint32
 	present   func(raw []byte, w, h uint32) error
 	character *characterData
+	idle      *animationClip
+	seek      float32
 }
 
 func newRenderer(opts rendererOptions) (*renderer, error) {
@@ -123,6 +129,9 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		presentFrame: opts.present, charData: opts.character,
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 		events:     make(chan interactionEvent, 16),
+	}
+	if opts.idle != nil {
+		r.idle = playbackState{clip: opts.idle, loop: true, time: opts.seek}
 	}
 	if err := r.init(); err != nil {
 		r.destroy()
@@ -383,8 +392,9 @@ func (r *renderer) createSwapchain() error {
 
 func (r *renderer) draw(angle float32) error {
 	fi := r.frame % framesInFlight
+	dt := float32(0)
 	if r.window != nil {
-		dt := float32(1.0 / 60.0)
+		dt = float32(1.0 / 60.0)
 		if !r.lastFrame.IsZero() {
 			dt = float32(time.Since(r.lastFrame).Seconds())
 			if dt > 0.25 {
@@ -393,6 +403,9 @@ func (r *renderer) draw(angle float32) error {
 		}
 		r.lastFrame = time.Now()
 		r.handleInput(dt)
+	}
+	if r.charData != nil {
+		r.poseCharacter(dt)
 	}
 	if r.offscreen {
 		// Offscreen targets are single-shot: submit, wait, read back.

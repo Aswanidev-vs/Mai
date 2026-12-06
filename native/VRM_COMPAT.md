@@ -19,9 +19,8 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | Meshes / primitives (indexed) | yes | indices converted to uint32 |
 | Skins (joints, inverse bind matrices) | yes | multiple skins deduplicated into one palette |
 | Materials / textures / images | yes | images returned as raw PNG/JPEG bytes |
-| Morph targets | unparsed | |
-| Animations (glTF) | unparsed | VRMA handled separately in a later phase |
-| Cameras, lights | unparsed | not needed for the companion |
+| Morph targets | parsed | not yet bound to the GPU |
+| Animations (glTF) | yes | VRMA retargeted onto humanoid bones (LINEAR only) || Cameras, lights | unparsed | not needed for the companion |
 
 ## VRM extensions
 
@@ -31,9 +30,9 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | `VRMC_vrm` humanoid bones | yes | normalized to VRM 1.0 names |
 | `VRM` (0.x) meta title | yes | |
 | `VRM` (0.x) humanoid bones | yes | thumb bones remapped to 1.0 names |
-| `VRMC_springBone` | unparsed | preserved in `Document.Extensions` only |
-| `VRM` (0.x) spring bones | unparsed | |
-| Expressions (`VRMC_vrm.expressions`) | unparsed | |
+| `VRMC_springBone` | parsed | simulation not implemented yet |
+| `VRM` (0.x) spring bones | parsed | simulation not implemented yet |
+| Expressions (`VRMC_vrm.expressions`) | parsed | not yet bound to the GPU |
 | Look-at | unparsed | |
 | First-person data | unparsed | |
 
@@ -53,10 +52,10 @@ documented limits, **no** = parsed but not used, **unparsed** = not read.
 | `KHR_texture_transform` | no | |
 | `KHR_materials_unlit` | no | treated as lit |
 | Texture mipmaps / anisotropy | no | single mip level |
-| Spring bones | no | Phase 5 |
-| VRMA animation | no | Phase 5 |
-| Expressions / blink / look-at | no | Phase 5 |
-| Facial morph targets | no | Phase 5 |
+| Spring bones | no | parsed; simulation pending |
+| VRMA animation | yes | idle clip playback (LINEAR keyframes) |
+| Expressions / blink / look-at | no | expressions parsed; GPU binding pending |
+| Facial morph targets | no | parsed; GPU binding pending |
 
 ## Coordinate conventions
 
