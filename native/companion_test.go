@@ -332,3 +332,38 @@ func TestPositivePitchLooksDown(t *testing.T) {
 		t.Fatalf("forward after +pitch = (%.3f, %.3f), want x>0 and a downward y", x, fy)
 	}
 }
+
+func TestCompanionEyeGazeIsClampedAndDistributed(t *testing.T) {
+	c := newCompanionState(nil)
+	c.gazePitch = 0.30 // beyond the eye limit
+	c.gazeYaw = 0.05
+	eyeYaw, eyePitch := c.eyeGaze()
+	if eyePitch != 0.175 || eyeYaw != 0.05 {
+		t.Fatalf("eye gaze = %v/%v, want clamped pitch 0.175 and full yaw 0.05", eyePitch, eyeYaw)
+	}
+	id := [4]float32{0, 0, 0, 1}
+	d := &characterData{
+		Local:    []nodeTRS{{Rotation: id}, {Rotation: id}, {Rotation: id}, {Rotation: id}},
+		Humanoid: map[string]int{"head": 0, "leftEye": 1, "rightEye": 2, "neck": 3},
+	}
+	c.apply(d)
+	wantEye := mulQuat(quatY(0.05), quatX(0.175))
+	for _, eye := range []int{1, 2} {
+		if got := d.Local[eye].Rotation; got != wantEye {
+			t.Fatalf("eye %d rotation = %v, want %v", eye, got, wantEye)
+		}
+	}
+	restPitch := float32(0.30 - 0.175)
+	wantHead := quatX(restPitch * 0.65)
+	for i := range wantHead {
+		if diff := d.Local[0].Rotation[i] - wantHead[i]; diff > 1e-6 || diff < -1e-6 {
+			t.Fatalf("head rotation = %v, want %v", d.Local[0].Rotation, wantHead)
+		}
+	}
+	wantNeck := quatX(restPitch * 0.35)
+	for i := range wantNeck {
+		if diff := d.Local[3].Rotation[i] - wantNeck[i]; diff > 1e-6 || diff < -1e-6 {
+			t.Fatalf("neck rotation = %v, want %v", d.Local[3].Rotation, wantNeck)
+		}
+	}
+}

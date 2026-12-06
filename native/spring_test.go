@@ -101,3 +101,39 @@ func TestQuatFromToRotatesVector(t *testing.T) {
 		}
 	}
 }
+
+func TestSpringsAreFrameRateIndependent(t *testing.T) {
+	// The same wall-clock time must produce the same tail at 60 and 144 Hz:
+	// the fixed-step accumulator, not the frame rate, drives the sim.
+	run := func(hz float32) [3]float32 {
+		d := makeSpringTestData(9.8, false)
+		frames := int(2 * hz) // two seconds
+		for i := 0; i < frames; i++ {
+			d.updateSprings(1 / hz)
+		}
+		return d.SpringChains[0].Joints[0].Cur
+	}
+	a, b := run(60), run(144)
+	for i := 0; i < 3; i++ {
+		if diff := float32(math.Abs(float64(a[i] - b[i]))); diff > 0.01 {
+			t.Fatalf("60 Hz tail %v differs from 144 Hz tail %v", a, b)
+		}
+	}
+}
+
+func TestHeadSpringSettlesWithSlightOvershoot(t *testing.T) {
+	now, vel := float32(0), float32(0)
+	peak := float32(0)
+	for i := 0; i < 240; i++ { // 4 s at 60 Hz
+		now, vel = springHead(now, vel, 0.3, 1.0/60.0)
+		if now > peak {
+			peak = now
+		}
+	}
+	if math.Abs(float64(now-0.3)) > 0.005 {
+		t.Fatalf("head spring settled at %v, want 0.3", now)
+	}
+	if peak <= 0.3 || peak > 0.3*1.15 {
+		t.Fatalf("peak %v, want a small overshoot above 0.3", peak)
+	}
+}

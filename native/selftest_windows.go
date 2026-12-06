@@ -77,7 +77,7 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 	step()
 	evs := drain()
 	check("head click raises head_patted", has(evs, "head_patted"), fmt.Sprintf("%v", evs))
-	check("head pat starts the nod reaction", r.interact.headPatTimer > 0, "timer is 0")
+	check("head pat arms the reaction window", r.interact.headPatTimer > 0, "timer is 0")
 	w.sendMessage(wmLButtonUp, 0, makeLParam(hx, hy))
 	step()
 	drain()

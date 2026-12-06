@@ -74,13 +74,18 @@ func (r *renderer) handleInput(dt float32) {
 			// Transparent area: the OS routes the click elsewhere (for the
 			// layered window) or NCHITTEST already passed it through.
 		case in.doubleClick && part == partHead:
-			r.interact.headPats++
-			r.interact.headPatTimer = headPatDuration
+			if r.interact.headPatTimer <= 0 {
+				r.interact.headPats++
+				r.interact.headPatTimer = headPatDuration
+			}
 			r.emit("double_click", part)
 		case part == partHead:
-			r.interact.headPats++
-			r.interact.headPatTimer = headPatDuration
-			r.emit("head_patted", part)
+			// One pat per reaction window: rapid clicks should not stack nods.
+			if r.interact.headPatTimer <= 0 {
+				r.interact.headPats++
+				r.interact.headPatTimer = headPatDuration
+				r.emit("head_patted", part)
+			}
 		default:
 			r.startDrag()
 			r.emit("drag_started", part)
@@ -196,16 +201,15 @@ func maxf(a, b float32) float32 {
 	return float32(math.Max(float64(a), float64(b)))
 }
 
-// setLocomotion switches the base clip with a short pose crossfade.
+// setLocomotion switches the base clip with a two-clip crossfade: the
+// outgoing clip keeps playing (at its own clock) until the fade ends.
 func (r *renderer) setLocomotion(clip *animationClip) {
 	if clip == nil || r.idle.clip == clip {
 		return
 	}
-	if r.charData != nil {
-		r.prevPose = append(r.prevPose[:0], r.charData.Local...)
-		r.fadeLeft = 0.25
-	}
+	r.prev = r.idle
 	r.idle = playbackState{clip: clip, loop: true}
+	r.fadeLeft = fadeSeconds
 }
 
 // blendPoses lerps the local pose toward target by t (translation/scale lerp,

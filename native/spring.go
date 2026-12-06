@@ -95,6 +95,11 @@ func (d *characterData) initSprings(bones []springBoneDef, colliderGroups [][]sp
 	}
 }
 
+// springSubstep is the fixed simulation step. The Verlet inertia term is per
+// step, so running the sim at a fixed rate from an accumulator keeps hair
+// behaviour identical at any frame rate (and unchanged from its 60 Hz tuning).
+const springSubstep = 1.0 / 60.0
+
 // updateSprings advances the simulation by dt and writes the resulting local
 // rotations. The caller rebuilds the palette afterwards.
 func (d *characterData) updateSprings(dt float32) {
@@ -102,11 +107,20 @@ func (d *characterData) updateSprings(dt float32) {
 		return
 	}
 	if dt <= 0 {
-		dt = 1.0 / 60.0
+		dt = springSubstep
 	}
 	if dt > 0.05 {
 		dt = 0.05
 	}
+	d.springAccum += dt
+	for d.springAccum >= springSubstep {
+		d.stepSprings(springSubstep)
+		d.springAccum -= springSubstep
+	}
+}
+
+// stepSprings is one fixed-step pass of every chain.
+func (d *characterData) stepSprings(dt float32) {
 	for ci := range d.SpringChains {
 		chain := &d.SpringChains[ci]
 		for ji := range chain.Joints {

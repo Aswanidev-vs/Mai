@@ -140,3 +140,87 @@ func TestGazeTargetLooksDownAtTheCamera(t *testing.T) {
 		t.Fatalf("yaw = %v, want 0 for a centred head", yaw)
 	}
 }
+
+func TestBlinkStateClosesAndReopens(t *testing.T) {
+	b := newBlinkState(7)
+	var peak float32
+	blinks := 0
+	prev := float32(0)
+	for i := 0; i < 60*60; i++ { // one minute at 60 Hz
+		w := b.update(1.0 / 60.0)
+		if w > 0 && prev == 0 {
+			blinks++
+		}
+		if w > peak {
+			peak = w
+		}
+		prev = w
+	}
+	// Random 2.5-6 s intervals: roughly 10-24 blinks a minute.
+	if blinks < 8 || blinks > 30 {
+		t.Fatalf("%d blinks in 60 s, want ~10-24", blinks)
+	}
+	if peak < 0.9 {
+		t.Fatalf("peak eyelid weight = %v, want a full blink somewhere", peak)
+	}
+}
+
+func TestBlinkStateVariesBySeed(t *testing.T) {
+	a, b := newBlinkState(1), newBlinkState(2)
+	first := func(s *blinkState) int {
+		for i := 0; i < 600; i++ {
+			if s.update(1.0/60.0) > 0 {
+				return i
+			}
+		}
+		return -1
+	}
+	fa, fb := first(a), first(b)
+	if fa < 0 || fb < 0 {
+		t.Fatalf("no blink within 10 s: %d/%d", fa, fb)
+	}
+	if fa == fb {
+		t.Fatalf("both seeds blinked first on frame %d", fa)
+	}
+}
+
+func TestCrossfadeBlendsTowardTheNewClip(t *testing.T) {
+	half := float32(math.Sqrt2 / 2)
+	d := &characterData{
+		Nodes:    []characterNode{{Rest: nodeTRS{Rotation: [4]float32{0, 0, 0, 1}, Scale: [3]float32{1, 1, 1}}}},
+		Parents:  []int32{-1},
+		Local:    make([]nodeTRS, 1),
+		Global:   make([]mat4, 1),
+		Humanoid: map[string]int{"head": 0},
+	}
+	rest := &animationClip{Name: "rest", Duration: 10}
+	turn := &animationClip{Name: "turn", Duration: 10, Channels: []animChannel{{
+		Bone: "head", Path: pathRotation,
+		Keys: []animKey{{Time: 0, Value: [4]float32{0, half, 0, half}}, {Time: 10, Value: [4]float32{0, half, 0, half}}},
+	}}}
+	r := &renderer{
+		charData: d,
+		idle:     playbackState{clip: rest, loop: true},
+		blink:    newBlinkState(1),
+	}
+	r.setLocomotion(turn)
+	if r.prev.clip != rest {
+		t.Fatal("the outgoing clip was not kept for the fade")
+	}
+	prevAngle := float32(0)
+	for i := 0; i < 16; i++ { // 0.27 s > fadeSeconds
+		r.poseCharacter(1.0 / 60.0)
+		q := d.Local[0].Rotation
+		angle := 2 * float32(math.Atan2(float64(q[1]), float64(q[3])))
+		if i > 0 && angle < prevAngle-1e-4 {
+			t.Fatalf("blend went backwards at frame %d: %v -> %v", i, prevAngle, angle)
+		}
+		prevAngle = angle
+	}
+	if math.Abs(float64(prevAngle-math.Pi/2)) > 0.02 {
+		t.Fatalf("final head angle = %v, want the new clip's 90 degrees", prevAngle)
+	}
+	if r.fadeLeft > 0 || r.prev.clip != nil {
+		t.Fatalf("fade did not finish: left=%v prev=%v", r.fadeLeft, r.prev.clip)
+	}
+}

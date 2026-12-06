@@ -192,6 +192,8 @@ type companionState struct {
 	lastVisemeLog string
 
 	poseNow, poseTarget euler
+	poseVel             euler
+	microPhase          float32
 	reaction            string
 	reactionTime        float32
 	reactionDuration    float32
@@ -222,7 +224,6 @@ type lipProsody struct {
 
 const (
 	maxPendingEnvelopes = 8
-	emotionBlendRate    = 6.0 // head pose smoothing, 1/seconds
 )
 
 func newCompanionState(b *bridge) *companionState {
@@ -272,20 +273,29 @@ func (c *companionState) update(dt float32) {
 		c.lastVisemeLog = c.viseme
 	}
 
-	// Smooth the head toward its status pose; a running reaction layers on top.
-	step := emotionBlendRate * dt
-	if step > 1 {
-		step = 1
-	}
-	c.poseNow.Pitch += (c.poseTarget.Pitch - c.poseNow.Pitch) * step
-	c.poseNow.Yaw += (c.poseTarget.Yaw - c.poseNow.Yaw) * step
-	c.poseNow.Roll += (c.poseTarget.Roll - c.poseNow.Roll) * step
+	// Head pose is a spring-damper, not a plain exponential ease: it settles
+	// with a slight overshoot and lag like a neck instead of gliding
+	// mechanically. A running reaction layers on top in apply.
+	c.poseNow.Pitch, c.poseVel.Pitch = springHead(c.poseNow.Pitch, c.poseVel.Pitch, c.poseTarget.Pitch, dt)
+	c.poseNow.Yaw, c.poseVel.Yaw = springHead(c.poseNow.Yaw, c.poseVel.Yaw, c.poseTarget.Yaw, dt)
+	c.poseNow.Roll, c.poseVel.Roll = springHead(c.poseNow.Roll, c.poseVel.Roll, c.poseTarget.Roll, dt)
+	c.microPhase += dt
 	if c.reactionTime > 0 {
 		c.reactionTime = max32(0, c.reactionTime-dt)
 	}
 	if c.actionUntil > 0 {
 		c.actionUntil = max32(0, c.actionUntil-dt)
 	}
+}
+
+// springHead advances one critically-ish damped spring step and returns the
+// new value and velocity. The slight underdamping gives a small overshoot.
+func springHead(now, vel, target, dt float32) (float32, float32) {
+	const k = 90.0
+	damping := float32(2 * math.Sqrt(k) * 0.85)
+	acc := (target-now)*k - vel*damping
+	vel += acc * dt
+	return now + vel*dt, vel
 }
 
 // handleEvent applies one decoded hub notification.
@@ -660,8 +670,21 @@ func (c *companionState) apply(d *characterData) {
 
 	// Head pose: status beat + the current reaction.
 	offset := c.poseNow
-	offset.Pitch += c.gazePitch
-	offset.Yaw += c.gazeYaw
+	// Gaze is distributed like a real look-at: the eyes lead with up to the
+	// VRM's look-at range, then the neck and head take the remainder. The eye
+	// part is applied to the eye bones below (they are head children).
+	eyeYaw, eyePitch := c.eyeGaze()
+	restYaw, restPitch := c.gazeYaw-eyeYaw, c.gazePitch-eyePitch
+	offset.Pitch += restPitch * 0.65
+	offset.Yaw += restYaw * 0.65
+	if neck, ok := d.Humanoid["neck"]; ok && neck >= 0 && neck < len(d.Local) {
+		q := mulQuat(quatY(restYaw*0.35), quatX(restPitch*0.35))
+		d.Local[neck].Rotation = mulQuat(q, d.Local[neck].Rotation)
+	}
+	// Breathing and idle drift: without it the head is perfectly still
+	// between events, which reads as a statue.
+	offset.Pitch += float32(math.Sin(float64(c.microPhase*1.4))) * 0.010
+	offset.Yaw += float32(math.Sin(float64(c.microPhase*0.6))) * 0.008
 	if c.dizzy > 0.02 {
 		// Dizzy wobble: a decaying roll/yaw circle layered over the pose.
 		amp := 0.10 * c.dizzy
@@ -687,6 +710,24 @@ func (c *companionState) apply(d *characterData) {
 			d.Local[node].Rotation = mulQuat(q, d.Local[node].Rotation)
 		}
 	}
+	if eyeYaw != 0 || eyePitch != 0 {
+		q := mulQuat(quatY(eyeYaw), quatX(eyePitch))
+		for _, name := range []string{"leftEye", "rightEye"} {
+			if node, ok := d.Humanoid[name]; ok && node >= 0 && node < len(d.Local) {
+				d.Local[node].Rotation = mulQuat(q, d.Local[node].Rotation)
+			}
+		}
+	}
+}
+
+// eyeGaze is the part of the gaze the eyeballs take, clamped to the VRM
+// look-at range (about 12 degrees horizontal, 10 vertical); the neck and head
+// take the rest.
+func (c *companionState) eyeGaze() (yaw, pitch float32) {
+	const yawLimit, pitchLimit = 0.21, 0.175
+	yaw = max32(-yawLimit, min32(yawLimit, c.gazeYaw))
+	pitch = max32(-pitchLimit, min32(pitchLimit, c.gazePitch))
+	return yaw, pitch
 }
 
 // quaternion helpers, (x, y, z, w) order matching the rest of the renderer.

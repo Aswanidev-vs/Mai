@@ -149,6 +149,7 @@ type characterData struct {
 	// Spring bones (hair physics).
 	SpringChains    []springChain
 	SpringColliders [][]springCollider
+	springAccum     float32 // leftover time for the fixed-step spring sim
 }
 
 // hitboxDef is a capsule definition tied to two humanoid bones, so the
@@ -556,14 +557,6 @@ func (r *renderer) updateCharacter(fi int, viewProj mat4) {
 	}
 	for i := 0; i < len(joints) && i < maxJoints; i++ {
 		bones[i] = joints[i]
-	}
-	// Head-pat reaction: a decaying nod applied in the head joint's local
-	// space (pivots at the head origin). Hair spring joints are not children of
-	// the head yet, so only the head and face move; Phase 5 adds spring bones.
-	if r.interact.headPatTimer > 0 && r.charData.HeadJoint >= 0 && r.charData.HeadJoint < maxJoints {
-		t := 1 - r.interact.headPatTimer/headPatDuration
-		angle := float32(math.Sin(float64(t*math.Pi*4))) * 0.10 * (1 - t)
-		bones[r.charData.HeadJoint] = mul4(bones[r.charData.HeadJoint], rotationX4(angle))
 	}
 }
 

@@ -113,9 +113,11 @@ type renderer struct {
 	lastFrame time.Time
 
 	// Animation (Phase 5).
-	idle     playbackState
-	actions  []playbackState
-	animTime float32
+	idle      playbackState
+	prev      playbackState // outgoing clip during a crossfade
+	blendFrom []nodeTRS
+	blink     *blinkState
+	actions   []playbackState
 
 	// Desktop physics (Phase 6).
 	body      *Body
@@ -128,9 +130,7 @@ type renderer struct {
 	// direction of travel reads better than the front walk.
 	walkLeftClip  *animationClip
 	walkRightClip *animationClip
-	prevPose      []nodeTRS
 	fadeLeft      float32
-
 	// Go core integration (Phase 8).
 	companion *companionState
 }
@@ -159,6 +159,7 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		offscreen: opts.offscreen, offscreenWidth: opts.width, offscreenHeight: opts.height,
 		presentFrame: opts.present, charData: opts.character,
 		samples:    opts.samples,
+		blink:      newBlinkState(uint32(time.Now().UnixNano())),
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 		events:     make(chan interactionEvent, 16),
 	}

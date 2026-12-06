@@ -133,6 +133,81 @@ func (r *renderer) locomotionClip() *animationClip {
 	return r.idleClip
 }
 
+// blinkState produces natural eyelid motion: randomised intervals, an
+// asymmetric close/open, occasional partial and double blinks. It replaces the
+// old metronomic fixed-period blink, which also stopped entirely whenever she
+// smiled (a happy character simply stopped blinking).
+type blinkState struct {
+	rng    uint32
+	wait   float32 // seconds until the next blink
+	t      float32 // seconds into the current blink, 0 = idle
+	close  float32
+	open   float32
+	depth  float32
+	second bool // a double blink follows
+	weight float32
+}
+
+func newBlinkState(seed uint32) *blinkState {
+	if seed == 0 {
+		seed = 0x9e3779b9
+	}
+	b := &blinkState{rng: seed}
+	// A random first blink keeps two characters from blinking in lockstep.
+	b.wait = 0.4 + 2.2*b.rand01()
+	return b
+}
+
+// rand01 advances the xorshift and returns [0,1).
+func (b *blinkState) rand01() float32 {
+	b.rng ^= b.rng << 13
+	b.rng ^= b.rng >> 17
+	b.rng ^= b.rng << 5
+	return float32(b.rng&0xFFFFFF) / float32(0x1000000)
+}
+
+// update advances the blink and returns the eyelid weight in [0,1].
+func (b *blinkState) update(dt float32) float32 {
+	if b.t <= 0 {
+		b.wait -= dt
+		if b.wait > 0 {
+			b.weight = 0
+			return 0
+		}
+		// A human blink closes fast and opens slower.
+		b.close = 0.07 + 0.03*b.rand01()
+		b.open = 0.12 + 0.13*b.rand01()
+		b.depth = 1
+		if b.rand01() < 0.25 {
+			b.depth = 0.45 + 0.3*b.rand01() // partial blink
+		}
+		if b.rand01() < 0.18 {
+			b.second = true // double blink shortly after
+		}
+		b.t = 1e-4
+	}
+	b.t += dt
+	switch {
+	case b.t < b.close:
+		b.weight = b.depth * (b.t / b.close)
+	case b.t < b.close+b.open:
+		b.weight = b.depth * (1 - (b.t-b.close)/b.open)
+	default:
+		b.weight = 0
+		b.t = 0
+		if b.second {
+			b.second = false
+			b.wait = 0.08
+		} else {
+			b.wait = 2.5 + 3.5*b.rand01()
+		}
+	}
+	return b.weight
+}
+
+// fadeSeconds is the locomotion crossfade duration.
+const fadeSeconds = 0.25
+
 // poseCharacter advances the idle and one-shot clips and rebuilds the joint
 // palette for this frame. Spring bones will hook in between posing and the
 // palette rebuild.
@@ -146,8 +221,27 @@ func (r *renderer) poseCharacter(dt float32) {
 	posed := false
 	if r.idle.clip != nil {
 		r.idle.advance(dt)
-		r.idle.clip.apply(r.idle.time, d)
 		posed = true
+	}
+	if r.fadeLeft > 0 && r.prev.clip != nil && r.idle.clip != nil {
+		// True two-clip crossfade: both clips keep advancing and the outgoing
+		// pose is regenerated from its clip every frame, so a mid-stride walk
+		// does not freeze for the fade and overlays are never baked into it.
+		r.prev.advance(dt)
+		if len(r.blendFrom) != len(d.Local) {
+			r.blendFrom = make([]nodeTRS, len(d.Local))
+		}
+		r.prev.clip.apply(r.prev.time, d)
+		copy(r.blendFrom, d.Local)
+		r.idle.clip.apply(r.idle.time, d)
+		t := clamp01(1 - r.fadeLeft/fadeSeconds)
+		blendPoses(r.blendFrom, d.Local, t*t*(3-2*t))
+		r.fadeLeft -= dt
+		if r.fadeLeft <= 0 {
+			r.prev = playbackState{}
+		}
+	} else if r.idle.clip != nil {
+		r.idle.clip.apply(r.idle.time, d)
 	}
 	for i := 0; i < len(r.actions); {
 		a := &r.actions[i]
@@ -163,11 +257,6 @@ func (r *renderer) poseCharacter(dt float32) {
 		for i := range d.Local {
 			d.Local[i] = d.Nodes[i].Rest
 		}
-	}
-	if r.fadeLeft > 0 && len(r.prevPose) == len(d.Local) {
-		t := 1 - r.fadeLeft/0.25
-		blendPoses(r.prevPose, d.Local, clamp01(t))
-		r.fadeLeft -= dt
 	}
 	if r.companion != nil {
 		// Emotions, lip sync and the status head beat are overlays on the
@@ -187,19 +276,12 @@ func (r *renderer) poseCharacter(dt float32) {
 		d.updateJointMatrices()
 	}
 
-	// Expressions: a short blink window every few seconds, then blend the
-	// morph targets. Lip sync and emotion feed the same expression state.
-	r.animTime += dt
+	// Expressions: eyelid motion from the blink state machine, then the morph
+	// targets. Lip sync and emotion feed the same expression state.
 	if len(d.Expressions) > 0 {
-		const blinkPeriod, blinkDuration = 3.4, 0.15
-		t := float32(math.Mod(float64(r.animTime), blinkPeriod))
 		w := float32(0)
-		if t < blinkDuration {
-			w = float32(math.Sin(float64(t / blinkDuration * math.Pi)))
-		}
-		// A big smile already squints the eyes; blinking over it looks wrong.
-		if d.ExprWeights["happy"] > 0.6 {
-			w = 0
+		if r.blink != nil {
+			w = r.blink.update(dt)
 		}
 		d.setExpression("blink", w)
 		d.blendMorphs()

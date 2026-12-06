@@ -369,7 +369,11 @@ where the user lets go.
 The camera sits at mid-body height, which made her stare over the viewer's
 head. `gazeTarget` computes the pitch/yaw from the head joint to the camera,
 and `trackGaze` eases it with the reference look-at's clamp (~35 degrees) before
-the head pose is applied. Walking is horizontal, so `locomotionClip` plays the
+the pose is applied. The gaze is distributed like a real look-at: the eye bones
+take up to the VRM range (~12 degrees yaw, 10 pitch), the neck 35% and the head
+65% of the remainder. Blink is a state machine (random 2.5-6 s intervals,
+asymmetric close/open, partial and double blinks) instead of a fixed pulse, and
+it keeps running while she smiles. Walking is horizontal, so `locomotionClip` plays the
 left/right profile VRMA for the direction of travel (`-walk-left`,
 `-walk-right`) and falls back to `-walk`; playing the front walk while the
 window slides sideways is what read as skating. Hard landings trigger a
@@ -532,7 +536,7 @@ readback and no `vkCmdResolveImage`. At 4x a presented overlay frame gains
 | 2 | Native Windows overlay: per-pixel transparency + pass-through | **verified** (layered ULW path; see §2) |
 | 3 | Basic VRM: load `mai.vrm`, draw with MToon subset | **verified** (skinned rest pose; see VRM_COMPAT.md) |
 | 4 | Interaction: head hit testing, grab/drag, capture | **verified** (synthetic-input self-test; see §7) |
-| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction, audio-driven lip sync and head gaze toward the viewer verified; eye-bone gaze and MToon matcap/rim/outline remain |
+| 5 | Animation: expressions, skeletal animation, VRMA | partial: VRMA skeletal playback, animated hitboxes, expressions/morph targets, blink, spring bones, head-pat reaction, audio-driven lip sync, eye/neck/head gaze toward the viewer, natural randomised blink, a true two-clip crossfade and fixed-step spring bones verified; MToon matcap/rim/outline remain |
 | 6 | Desktop physics | **verified** (unit tests + synthetic key input; window-edge surfaces are Phase 7) |
 | 7 | Window awareness (sit on edges) | **verified**: lands on another app window's top edge (feet exactly on the DWM top), follows it when moved, falls to the taskbar top when it closes; tracker unit tests + fallback refresh. Sit uses the idle clip (no sit asset) |
 | 8 | Go integration (WS + Renderer interface) | **verified against a protocol-faithful fake hub and the live Go core**: connect + presence/status/phase/emotion/prosody/chat/binary TTS all applied, mouth shapes observed (`aa`, `ih/1.00`), the thinking head pose observed, reconnect test, and `companion.interaction` reaches the hub. In the live run the PCM streams *after* `chat.response`, so the first chunk corrects the text duration and its RMS windows feed the playing sentence; a legacy whole-reply `done:true` is ignored for lip-sync. See §10 |
