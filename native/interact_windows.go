@@ -92,6 +92,15 @@ func (r *renderer) handleInput(dt float32) {
 	}
 	if r.interact.dragging && in.moves {
 		r.moveDrag()
+		if r.body != nil {
+			// Keep the physics anchor under the pointer so the drop point is
+			// where the user let go, not the grab point.
+			wr := r.window.windowRect()
+			r.body.Place(Vec2{
+				X: float32(wr.Left) + float32(r.extent.Width)/2,
+				Y: float32(wr.Top) + float32(r.extent.Height),
+			})
+		}
 	}
 	if in.released || in.captureLost {
 		if r.interact.dragging {

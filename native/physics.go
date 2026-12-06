@@ -96,6 +96,13 @@ func (b *Body) Grab() {
 	b.Vel = Vec2{}
 }
 
+// Place moves the anchor while grabbed, so releasing drops her from where the
+// pointer left her instead of snapping back to the grab point.
+func (b *Body) Place(feet Vec2) {
+	b.Feet = feet
+	b.Vel = Vec2{}
+}
+
 // Release drops the character: it keeps a little of the drag velocity and
 // falls under gravity.
 func (b *Body) Release(dragVel Vec2) {

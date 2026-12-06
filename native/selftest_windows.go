@@ -37,6 +37,14 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 		return false
 	}
 	step := func() { r.handleInput(1.0 / 60.0) }
+	// dragStep mirrors the real frame: input, then the physics window
+	// placement that used to snap a dragged window back to the grab point.
+	dragStep := func() {
+		r.handleInput(1.0 / 60.0)
+		if r.body != nil {
+			r.stepPhysics(1.0 / 60.0)
+		}
+	}
 
 	width, height := int32(r.extent.Width), int32(r.extent.Height)
 	cam := r.characterCamera()
@@ -105,11 +113,16 @@ func runSelfTest(w *nativeWindow, r *renderer) int {
 	// Move well outside the window's original bounds: capture must keep the
 	// drag alive beyond the character.
 	setCursorPos(600, 800)
-	step()
+	dragStep()
 	after := w.windowRect()
 	check("drag moves the window with the cursor",
 		after.Left-before.Left == 200 && after.Top-before.Top == 400,
 		fmt.Sprintf("moved %d,%d", after.Left-before.Left, after.Top-before.Top))
+	if r.body != nil {
+		check("drag carries the physics anchor",
+			int32(r.body.Feet.X) == after.Left+width/2 && int32(r.body.Feet.Y) == after.Top+height,
+			fmt.Sprintf("feet=(%.0f,%.0f) window=%+v", r.body.Feet.X, r.body.Feet.Y, after))
+	}
 
 	w.sendMessage(wmLButtonUp, 0, makeLParam(tx, ty))
 	step()

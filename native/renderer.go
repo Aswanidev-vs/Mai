@@ -451,6 +451,23 @@ func (r *renderer) createSwapchain() error {
 	return nil
 }
 
+// stepPhysics advances the body and places the window at its anchor. While
+// the pointer is dragging her, the drag owns the window position (the anchor
+// is synced from the window in handleInput), so it is not overwritten here.
+func (r *renderer) stepPhysics(dt float32) {
+	surf := r.desktopSurfaces()
+	r.body.Step(dt, surf, desktopBounds())
+	if !r.interact.dragging {
+		tl := r.body.WindowTopLeft()
+		r.window.moveTo(int32(tl.X), int32(tl.Y))
+	}
+	if r.verbose && r.frame%30 == 0 {
+		fmt.Printf("[PHYS] feet=(%.0f,%.0f) vel=(%.0f,%.0f) state=%s grounded=%v surfaces=%d dragging=%v\n",
+			r.body.Feet.X, r.body.Feet.Y, r.body.Vel.X, r.body.Vel.Y,
+			r.body.AnimationState(), r.body.Grounded, len(surf), r.interact.dragging)
+	}
+}
+
 func (r *renderer) draw(angle float32) error {
 	fi := r.frame % framesInFlight
 	dt := float32(0)
@@ -478,15 +495,7 @@ func (r *renderer) draw(angle float32) error {
 	if r.body != nil && r.window != nil {
 		// Physics runs on the window position; platforms come from tracked
 		// desktop windows when enabled, plus the screen floor.
-		surf := r.desktopSurfaces()
-		r.body.Step(dt, surf, desktopBounds())
-		tl := r.body.WindowTopLeft()
-		r.window.moveTo(int32(tl.X), int32(tl.Y))
-		if r.verbose && r.frame%30 == 0 {
-			fmt.Printf("[PHYS] feet=(%.0f,%.0f) vel=(%.0f,%.0f) state=%s grounded=%v surfaces=%d\n",
-				r.body.Feet.X, r.body.Feet.Y, r.body.Vel.X, r.body.Vel.Y,
-				r.body.AnimationState(), r.body.Grounded, len(surf))
-		}
+		r.stepPhysics(dt)
 	}
 	if r.window != nil && r.window.minimized() {
 		// No drawable surface while iconic; skip before touching the swapchain.
@@ -753,7 +762,8 @@ func pickSamples(want uint32, masks ...uint32) uint32 {
 	return s
 }
 
-func chooseFormat(pd vk.PhysicalDevice, surf vk.SurfaceKHR) (vk.Format, uint32) {	formats, _ := pd.SurfaceFormats(surf)
+func chooseFormat(pd vk.PhysicalDevice, surf vk.SurfaceKHR) (vk.Format, uint32) {
+	formats, _ := pd.SurfaceFormats(surf)
 	for _, f := range formats {
 		if f.Format == vk.FormatB8G8R8A8Unorm && f.ColorSpace == vk.ColorSpaceSRGBNonlinear {
 			return f.Format, f.ColorSpace
