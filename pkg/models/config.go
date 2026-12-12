@@ -164,6 +164,13 @@ type Config struct {
 		// by default because per-sentence pitch changes trade vocal consistency
 		// for expression, and consistency is what makes a clone recognisable.
 		PitchShift bool `yaml:"pitch_shift"`
+		// Humanize adds per-sentence micro-variation to TTS delivery: speed
+		// jittered by up to ±2.5% and, only when pitch shaping is on, pitch by
+		// up to ±1.5%. The jitter is seeded by (turn, sentence index), so it is
+		// deterministic — replaying a turn sounds identical. It changes no
+		// words and inserts no silence. nil means enabled; false restores the
+		// exact legacy emotion/style parameters for every sentence.
+		Humanize *bool `yaml:"humanize"`
 		// ExciterAmount mixes synthesised harmonics of the voice's presence band
 		// into the air band, restoring perceived brightness on a band-limited
 		// model (Pocket is 24 kHz, so it has no real top end). 0 = off.

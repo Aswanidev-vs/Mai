@@ -1011,6 +1011,33 @@ func main() {
 
 	log.Printf("[TTS] Synthesizer ready (%s)", cfg.TTS.ActiveModel)
 
+	// Sentence index within the current TTS turn, for humanize jitter seeding
+	// (see tts_humanize.go). speak is called sequentially per turn, so a single
+	// (seq, counter) pair suffices: a new seq resets the counter, and a
+	// superseded turn's counter is simply abandoned. seq==0 (turn-less
+	// one-shots) keeps counting on the same pair.
+	var humanizeMu sync.Mutex
+	var humanizeSeq int64 = -1
+	var humanizeIdx int64
+	nextHumanizeIdx := func(seq int64) int64 {
+		humanizeMu.Lock()
+		defer humanizeMu.Unlock()
+		if seq != humanizeSeq {
+			humanizeSeq = seq
+			humanizeIdx = 0
+		}
+		idx := humanizeIdx
+		humanizeIdx++
+		return idx
+	}
+	// ttsHumanize is the tts.humanize gate (nil = enabled, like the other
+	// *bool switches). False = exact legacy adapter parameters per sentence.
+	ttsHumanize := cfg.TTS.Humanize == nil || *cfg.TTS.Humanize
+	if ttsHumanize {
+		log.Printf("[TTS] Per-sentence humanize jitter on (speed ±%.1f%%, pitch ±%.1f%% when tts.pitch_shift is on)",
+			humanizeSpeedSpread*100, humanizePitchSpread*100)
+	}
+
 	// speak enqueues a sentence for the renderer + streaming player below.
 	// Keeping a single consumer serializes all TTS so sentences never
 	// overlap, and lets barge-in drain the queue.
@@ -1020,6 +1047,10 @@ func main() {
 		}
 		if volume == 0 {
 			volume = 1.0
+		}
+		if ttsHumanize {
+			idx := nextHumanizeIdx(seq)
+			speed, pitch = applyHumanize(speed, pitch, seq, idx, true, cfg.TTS.PitchShift)
 		}
 		if seq > 0 {
 			latestTurn.Store(seq)
@@ -1654,6 +1685,13 @@ func main() {
 	if cfg.Agentic.Enabled {
 		log.Println("[BOOT] Initializing Agentic Architecture...")
 		bus = events.NewBus()
+
+		// Voice-command gestures ("jump", "wave", ...) parsed by the regex
+		// fast path publish companion.action on this same bus, so both the
+		// native overlay and the browser character receive them.
+		executor.SetCompanionActionPublisher(func(action string) {
+			publishCompanionAction(bus, action)
+		})
 
 		// Route desktop automation phases to the overlay through the same bus
 		// that carries companion.action and companion.dance.
@@ -3167,6 +3205,26 @@ func publishPhase(bus interfaces.EventBus, phase string) {
 		Payload: map[string]interface{}{
 			"phase":   phase,
 			"turn_id": observability.CurrentTurnID(),
+		},
+	})
+}
+
+// publishCompanionAction asks both avatar clients to play a physical
+// gesture (jump, wave, dance, ...). It follows the same bus pattern as
+// publishPhase/publishProsody: the native bridge forwards companion.action
+// to the overlay, and the server bridge forwards it to the browser, whose
+// ws-client already handles it generically (character.performAction).
+// Duration matches the orchestrator's existing companion.action producer.
+func publishCompanionAction(bus interfaces.EventBus, action string) {
+	if bus == nil || action == "" {
+		return
+	}
+	bus.Publish(interfaces.Event{
+		Type:   "companion.action",
+		Source: "main",
+		Payload: map[string]interface{}{
+			"action":   action,
+			"duration": 4.0,
 		},
 	})
 }

@@ -1685,13 +1685,22 @@ func (o *Orchestrator) publishTTS(text string) {
 	// emotion state that drives empathetic response + TTS.
 	if o.bus != nil {
 		maiEmotion := o.emotion.DetectFromTextNoRecord(text)
+		payload := map[string]interface{}{
+			"emotion":   string(maiEmotion.Type),
+			"intensity": maiEmotion.Confidence,
+		}
+		// Optional shared-contract gesture: renderer reads "action" if
+		// present (strong excited -> clap, strong happy -> wave). Omitted
+		// for expression-only emotions. Published here — before the
+		// TTSFunc handoff below enqueues speech — so face/body react with
+		// the voice, not after it.
+		if act := personality.ActionForEmotionState(maiEmotion); act != "" {
+			payload["action"] = act
+		}
 		o.bus.Publish(interfaces.Event{
-			Type:   "emotion.mai",
-			Source: "agent.orchestrator",
-			Payload: map[string]interface{}{
-				"emotion":   string(maiEmotion.Type),
-				"intensity": maiEmotion.Confidence,
-			},
+			Type:    "emotion.mai",
+			Source:  "agent.orchestrator",
+			Payload: payload,
 		})
 	}
 

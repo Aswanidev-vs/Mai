@@ -226,6 +226,13 @@ tts:
   # recognised by its consistency. Turn on if you want the style's pitch
   # ("calm" = 0.95, "warm" = 1.05) to actually shape the voice.
   pitch_shift: false
+  # humanize: per-sentence micro-variation so consecutive sentences do not all
+  # land at exactly the same speed. Speed is jittered ±2.5% and pitch ±1.5%
+  # (pitch only takes effect when pitch_shift above is on), seeded by
+  # (turn, sentence index) — deterministic per replay, no word changes, no
+  # inserted silence. Set false for the exact legacy emotion/style parameters
+  # on every sentence.
+  humanize: true
   # exciter_amount: brightness. Pocket is a 24 kHz model, so everything above
   # ~12 kHz is simply absent — that IS the "dulled / toned down" sound, and no
   # filter or gain can put it back. This synthesises harmonics from the band the

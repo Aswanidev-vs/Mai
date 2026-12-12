@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/user/mai/internal/personality"
 )
 
 // ActionType represents the type of automation action.
@@ -24,7 +26,10 @@ const (
 	ActionScreenshot ActionType = "system.screenshot"
 	ActionWebSearch  ActionType = "web.search"
 	ActionPlayMedia  ActionType = "media.play"
-	ActionNone       ActionType = "none"
+	// ActionCompanion is a physical gesture for the avatar (jump, wave, ...),
+	// published on the bus as companion.action instead of driving the OS.
+	ActionCompanion ActionType = "companion.action"
+	ActionNone      ActionType = "none"
 )
 
 // Action represents a parsed automation command.
@@ -52,6 +57,30 @@ type parseRule struct {
 func NewActionParser() *ActionParser {
 	return &ActionParser{
 		rules: []parseRule{
+			// Companion gestures: bare voice commands like "jump", "wave",
+			// "do a flip". Anchored to the whole utterance on purpose — "run
+			// the installer" or "I love to dance" are conversation, not
+			// commands, and must fall through to the LLM. The captured verb
+			// lands in Params["action"]; Execute normalises synonyms
+			// (flip -> backflip, twirl -> spin) against the shared enum.
+			{
+				pattern:    regexp.MustCompile(`(?i)^(?:please\s+)?(?:mai[,\s]+)?(?:do\s+(?:a\s+)?)?(jump|spin|backflip|wave|clap|walk|run|bow|dance)(?:\s+(?:for\s+me|to\s+me|please))?$`),
+				actionType: ActionCompanion,
+				paramKeys:  []string{"action"},
+				confidence: 0.95,
+			},
+			{
+				pattern:    regexp.MustCompile(`(?i)^(?:please\s+)?(?:mai[,\s]+)?(?:do\s+(?:a\s+)?)?(flip|back[-\s]?flip|twirl)(?:\s+please)?$`),
+				actionType: ActionCompanion,
+				paramKeys:  []string{"action"},
+				confidence: 0.95,
+			},
+			{
+				pattern:    regexp.MustCompile(`(?i)^(?:please\s+)?(?:mai[,\s]+)?take\s+a\s+(bow)(?:\s+(?:for\s+me|please))?$`),
+				actionType: ActionCompanion,
+				paramKeys:  []string{"action"},
+				confidence: 0.95,
+			},
 			// Web search with platform: "search interstellar on google", "look up weather on bing"
 			{
 				pattern:    regexp.MustCompile(`(?i)^(search|find|look\s*up)\s+(.+?)\s+(?:on|using)\s+(google|bing|yahoo|duckduckgo|youtube|wikipedia)(?:\s+(?:in|using|on)\s+(chrome|brave|firefox|edge))?`),
@@ -328,6 +357,50 @@ func splitSentences(text string) []string {
 	return sentences
 }
 
+// normalizeCompanionAction maps a captured gesture word (including ASR-ish
+// synonym spellings) to a shared-contract companion action key, or "" when
+// the word is not a known gesture. "back flip"/"back-flip" collapse to
+// "backflip" before lookup.
+func normalizeCompanionAction(raw string) string {
+	key := strings.NewReplacer(" ", "", "-", "").Replace(strings.ToLower(strings.TrimSpace(raw)))
+	switch key {
+	case "flip":
+		key = "backflip"
+	case "twirl":
+		key = "spin"
+	}
+	if personality.IsCompanionAction(key) {
+		return key
+	}
+	return ""
+}
+
+// companionActionFeedback is the short spoken acknowledgement for a gesture.
+func companionActionFeedback(action string) string {
+	switch action {
+	case personality.CompanionActionJump:
+		return "Jumping!"
+	case personality.CompanionActionSpin:
+		return "Spinning!"
+	case personality.CompanionActionBackflip:
+		return "Flipping!"
+	case personality.CompanionActionWave:
+		return "Waving!"
+	case personality.CompanionActionClap:
+		return "Clapping!"
+	case personality.CompanionActionWalk:
+		return "Walking!"
+	case personality.CompanionActionRun:
+		return "Running!"
+	case personality.CompanionActionBow:
+		return "Bowing!"
+	case personality.CompanionActionDance:
+		return "Dancing!"
+	default:
+		return "On it!"
+	}
+}
+
 // isDestructive returns true if the action could cause data loss or system changes.
 func isDestructive(actionType ActionType) bool {
 	switch actionType {
@@ -514,6 +587,13 @@ type ActionExecutor struct {
 	parser        *ActionParser
 	minConfidence float64
 
+	// publishCompanion forwards a physical gesture (jump, wave, ...) to the
+	// companion renderers. nil when no companion bus is attached (gestures
+	// then still acknowledge vocally). Set once at startup via
+	// SetCompanionActionPublisher; Execute reads it under the same caller
+	// lock convention as pending.
+	publishCompanion func(action string)
+
 	// mu serializes pending state and the prepare/confirm workflow. Voice and
 	// typed-chat turns can reach the executor concurrently, and two turns must
 	// not interleave WhatsApp's prepare/confirm state.
@@ -535,6 +615,14 @@ func (e *ActionExecutor) SetMinConfidence(c float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.minConfidence = c
+}
+
+// SetCompanionActionPublisher wires the companion gesture sink (the bus
+// publish helper in main). Called once at startup before any turn runs.
+func (e *ActionExecutor) SetCompanionActionPublisher(fn func(action string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.publishCompanion = fn
 }
 
 // ParseAndExecute parses text and immediately executes if confidence is high enough.
@@ -746,6 +834,20 @@ func isCancelPhrase(text string) bool {
 // Execute runs a specific action and returns human-readable feedback.
 func (e *ActionExecutor) Execute(action Action) (string, error) {
 	switch action.Type {
+	case ActionCompanion:
+		// Physical gesture for the avatar: no Automation/OS involvement, so
+		// this is safe with a nil Automation and while speaking — the
+		// renderers queue or drop overlapping gestures sensibly.
+		raw, _ := action.Params["action"].(string)
+		gesture := normalizeCompanionAction(raw)
+		if gesture == "" {
+			return "", fmt.Errorf("unknown companion action %q", raw)
+		}
+		if e.publishCompanion != nil {
+			e.publishCompanion(gesture)
+		}
+		return companionActionFeedback(gesture), nil
+
 	case ActionOpenApp:
 		name, ok := action.Params["name"].(string)
 		if !ok {
