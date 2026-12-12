@@ -26,6 +26,11 @@ type OllamaOptions struct {
 	// buildChatMessages trims history to stay inside whatever value is pinned,
 	// so the persona always survives. 0 disables pinning.
 	NumCtx int
+
+	// NumGPU forces that many layers onto the GPU (llama.cpp -ngl). A large
+	// value (e.g. 999) offloads every layer; on an AMD iGPU Ollama's VRAM
+	// heuristic otherwise leaves most layers on the CPU. 0 = Ollama auto.
+	NumGPU int
 }
 
 // OllamaProvider implements interfaces.LLMProvider using the Ollama API
@@ -36,6 +41,7 @@ type OllamaProvider struct {
 	think        *bool // nil = use model default, false = disable thinking
 	minP         float64
 	numCtx       int
+	numGPU       int
 	client       *http.Client
 }
 
@@ -47,6 +53,7 @@ func NewOllamaProvider(model, url, systemPrompt string, think *bool, opts Ollama
 		think:        think,
 		minP:         opts.MinP,
 		numCtx:       opts.NumCtx,
+		numGPU:       opts.NumGPU,
 		client:       &http.Client{Timeout: 5 * time.Minute},
 	}
 }
@@ -61,7 +68,7 @@ const ollamaKeepAlive = "10m"
 // discards from the front of the prompt regardless of it, so the persona is
 // protected by trimming history in buildChatMessages instead.
 func (p *OllamaProvider) applyTokenOptions(options map[string]interface{}) map[string]interface{} {
-	if p.minP > 0 || p.numCtx > 0 {
+	if p.minP > 0 || p.numCtx > 0 || p.numGPU > 0 {
 		if options == nil {
 			options = make(map[string]interface{}, 1)
 		}
@@ -71,6 +78,9 @@ func (p *OllamaProvider) applyTokenOptions(options map[string]interface{}) map[s
 	}
 	if p.numCtx > 0 {
 		options["num_ctx"] = p.numCtx
+	}
+	if p.numGPU > 0 {
+		options["num_gpu"] = p.numGPU
 	}
 	return options
 }

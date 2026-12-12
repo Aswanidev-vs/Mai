@@ -358,6 +358,12 @@ llm:
   # than fixing personality. 8192 measured to load and run on this machine's
   # 4GB GTX 1650; 4096 fits ~4 decorated turns.
   num_ctx: 4096
+  # num_gpu forces this many layers onto the GPU (llama.cpp -ngl). Ollama's
+  # VRAM heuristic otherwise leaves most layers on the CPU on small cards,
+  # which is the single biggest CPU load in the system. 999 = every layer.
+  # If the model fails to load (VRAM overflow), lower it (e.g. 24 of 32
+  # layers) and verify with `ollama ps` -> PROCESSOR column (want 100% GPU).
+  num_gpu: 999
   # Verbatim user/assistant pairs sent to the chat API for long-conversation
   # continuity (exact words, pronoun resolution, callbacks). Older pairs keep
   # living in summarized working memory. The provider also drops the oldest

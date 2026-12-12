@@ -79,6 +79,7 @@ func (f *Factory) ollamaOpts() OllamaOptions {
 	return OllamaOptions{
 		MinP:   f.config.LLM.Sampling.MinP,
 		NumCtx: f.config.LLM.NumCtx,
+		NumGPU: f.config.LLM.NumGPU,
 	}
 }
 
