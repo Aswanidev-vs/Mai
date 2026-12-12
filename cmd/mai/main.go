@@ -69,6 +69,15 @@ func bargeLoudThreshold(cfgVal, floor float64) float64 {
 	return math.Max(cfgVal, floor*3)
 }
 
+// bargeArmed reports whether a barge-in candidate may accumulate sustain:
+// after the AEC warmup, or earlier when the residual is clearly not her
+// echo. An unconverged canceller leaks her voice at coherence ~0.85-1.0,
+// so a "clearly not echo" bar at half the echo ceiling cannot false-trigger
+// from her own audio, but lets an instant "stop" interrupt from frame one.
+func bargeArmed(warm bool, coherence, echoMax float64) bool {
+	return warm || coherence < echoMax*0.5
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -2771,9 +2780,11 @@ func main() {
 				warm := time.Since(time.Unix(0, ttsStartedNano.Load())) > bargeInWarmup
 				loud := crms > bargeLoudThreshold(cfg.Audio.BargeInThreshold*bargeInMargin, bargeFloorRMS)
 				// The coherence scan costs ~1.6M multiply-adds, so it only runs
-				// once the cheap energy gate has already fired.
+				// once the cheap energy gate has already fired. It also runs
+				// during warmup now: bargeArmed uses it to let clearly-not-echo
+				// speech interrupt from the first frames of a reply.
 				var coherence float64
-				if warm && loud {
+				if loud {
 					coherence = echoCanceller.EchoCoherence(clean)
 				}
 				// Energy alone must not cut Mai off: her own voice is loud in the
@@ -2800,7 +2811,7 @@ func main() {
 					return
 				}
 				switch {
-				case !warm || !loud:
+				case !loud || !bargeArmed(warm, coherence, bargeInEchoMax):
 					// Candidate died (or never started): discard any buffered
 					// candidate audio and unfreeze adaptation. The same two
 					// lines appear in every reset branch below.

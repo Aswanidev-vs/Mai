@@ -216,3 +216,17 @@ func TestBargeInLoudThresholdAdaptiveFloor(t *testing.T) {
 	// Both zero (unconfigured threshold, unlearnt floor) stays zero.
 	assert.Equal(t, float64(0), bargeLoudThreshold(0, 0))
 }
+
+// TestBargeInArmed pins the warmup exception: during AEC warmup a candidate
+// may only run when the residual is clearly not her echo (coherence far
+// below the echo ceiling); her leaked voice scores ~0.85+, never arming.
+func TestBargeInArmed(t *testing.T) {
+	const echoMax = 0.7
+	assert.True(t, bargeArmed(true, 0.9, echoMax), "warm always armed")
+	assert.True(t, bargeArmed(true, 0.0, echoMax))
+	assert.False(t, bargeArmed(false, 0.9, echoMax), "unconverged echo leak must not arm")
+	assert.False(t, bargeArmed(false, 0.85, echoMax))
+	assert.False(t, bargeArmed(false, echoMax*0.5, echoMax), "boundary is not clearly-not-echo")
+	assert.True(t, bargeArmed(false, 0.1, echoMax), "uncorrelated speech arms during warmup")
+	assert.True(t, bargeArmed(false, 0.0, echoMax))
+}

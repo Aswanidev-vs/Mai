@@ -243,12 +243,29 @@ Say **"Mai"**, **"Hey Mai"** to wake the assistant. Speak your request naturally
 | **Local LLM Integration** | ✅ Ready | Ollama backend with auto-start support; multi-provider capable |
 | **Multi-Model TTS** | ✅ Ready | Switch between Supertonic, Pocket, and ZipVoice synthesizers |
 | **Follow-Up Queries** | ✅ Ready | 15-second conversation window without repeating the wake word |
-| **Interruptible Playback** | ✅ Ready | Speak during TTS to interrupt and redirect |
+| **Interruptible Playback** | ✅ Ready | Speak during TTS to interrupt and redirect — layered echo/voice/sustain gates, candidate speech preserved into ASR (see Barge-in below) |
 | **Structured Action Parser** | ✅ Ready | High-reliability regex parser (Fast Path) + LLM-based action fallback |
 | **System Automation** | ✅ Ready | UI automation via RobotGo (WhatsApp, Telegram, YouTube, App Control) |
 | **YAML Configuration** | ✅ Ready | Single config file controls all speech and LLM components |
 | **Audio I/O** | ✅ Ready | Cross-platform microphone capture and speaker playback via miniaudio |
-| **GPU Offloading** | ✅ Ready | CUDA/CoreML/OpenCL support for KWS, VAD, ASR, TTS |
+| **GPU Offloading** | ✅ Ready | LLM layers forced onto GPU via Ollama `num_gpu` (CUDA/Vulkan backend); bundled sherpa models run on CPU (no DirectML/CUDA build is shipped) |
+
+#### Barge-in
+
+Interrupting Mai while she speaks is gated in layers, in this order: AEC
+residual energy above an adaptive threshold (`max(barge_in_threshold × 2.5,
+learned noise floor × 3)` — the floor is EMA-tracked from non-playback
+frames, so quiet speakers can still break in and loud rooms don't false-fire),
+echo coherence (the residual must not be a delayed copy of her own playback),
+a voiced verdict (denoiser *or* VAD segment), and a 150 ms sustain. During
+the AEC warmup (first 400 ms of a reply) a candidate may still arm early when
+coherence is clearly not echo, so an instant "stop" works. While a candidate
+is active the cleaned frames are buffered (2 s ring) and seeded into ASR the
+moment the gate confirms, so the first syllables of the interruption are
+heard instead of discarded; the echo canceller's adaptation freezes during
+double-talk rather than resetting. For 2.5 s after playback ends, a post-TTS
+gate keeps reverb tails out of ASR using the same denoiser+VAD second
+opinion. Tune with `audio.barge_in_*` in `config.yaml`.
 
 ### Companion UI Features
 
@@ -261,7 +278,7 @@ Say **"Mai"**, **"Hey Mai"** to wake the assistant. Speak your request naturally
 | **Spring-Damper Head** | ✅ Ready | Stiffness=120, Damping=16 physics for mouse-tracking head movement |
 | **Auto-Blink** | ✅ Ready | State machine: idle→closing(75ms)→opening(150-300ms), 3-8s delay |
 | **Mouse Eye Tracking** | ✅ Ready | Raycast screen→3D plane projection for gaze following |
-| **Breathing Animation** | ✅ Ready | Multi-layered sine waves (0.75Hz base rate) |
+| **Breathing Animation** | ✅ Ready | Irregular 12–16 breaths/min with occasional pauses; spine/chest pitch + shoulder rise |
 | **Idle Behaviors** | ✅ Ready | Stretch, glance, adjust, breatheDeep, headNod, shoulderShrug |
 | **Micro-Expressions** | ✅ Ready | Subtle expression flickers every 3-8 seconds |
 | **Spontaneous Smiling** | ✅ Ready | 15% chance every 8-20 seconds, sine curve fade |
@@ -808,6 +825,7 @@ llm:
   hybrid_mode: false
   think: true
   num_ctx: 131072
+  num_gpu: 999           # force all layers onto the GPU (check `ollama ps` shows 100% GPU)
   chat_history_turns: 20
   # cloud:
   #   provider: "openrouter"
