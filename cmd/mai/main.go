@@ -34,6 +34,7 @@ import (
 	"github.com/user/mai/internal/agent"
 	"github.com/user/mai/internal/cognition"
 	"github.com/user/mai/internal/events"
+	"github.com/user/mai/internal/kittenasr"
 	"github.com/user/mai/internal/llm"
 	"github.com/user/mai/internal/memory"
 	"github.com/user/mai/internal/observability"
@@ -392,9 +393,10 @@ func main() {
 
 	log.Println("[VAD] Voice activity detector ready")
 
-	// 3. Initialize ASR (supports: qwen3, nemotron, omnilingual, transducer)
+	// 3. Initialize ASR (supports: qwen3, kitten, nemotron, omnilingual, transducer)
 	var recognizer *sherpa.OnlineRecognizer
 	var offlineRecognizer *sherpa.OfflineRecognizer
+	var kittenEngine *kittenasr.Pure
 	var asrStream *sherpa.OnlineStream
 	// Dual-mode fallback
 	var fallbackOfflineRecognizer *sherpa.OfflineRecognizer
@@ -420,6 +422,36 @@ func main() {
 		}
 		defer sherpa.DeleteOfflineRecognizer(offlineRecognizer)
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
+
+	case "kitten":
+		weightsName := cfg.ASR.Kitten.Weights
+		if weightsName == "" {
+			weightsName = "quantized.safetensors"
+		}
+		tokDir := ""
+		if cfg.ASR.Kitten.Tokenizer != "" {
+			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
+		}
+		// Kitten's scaffold wants a full language name; accept the short
+		// codes used by the other ASR configs ("en").
+		lang := cfg.ASR.Kitten.Language
+		switch strings.ToLower(lang) {
+		case "en":
+			lang = "English"
+		case "auto", "": // auto-detect
+			lang = ""
+		}
+		eng, err := kittenasr.LoadPure(kittenasr.PureConfig{
+			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
+			TokenizerDir: tokDir,
+			Language:     lang,
+			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
+		})
+		if err != nil {
+			log.Fatalf("[ASR] Failed to load Kitten recognizer: %v", err)
+		}
+		kittenEngine = eng
+		log.Println("[ASR] Offline Kitten recognizer ready (pure-Go safetensors)")
 
 	case "nemotron":
 		asrConfig := sherpa.OnlineRecognizerConfig{}
@@ -505,7 +537,7 @@ func main() {
 		log.Println("[ASR] Streaming Transducer recognizer ready")
 
 	default:
-		log.Fatalf("[ASR] Unknown active_model: %q (valid: qwen3, nemotron, omnilingual, transducer)", cfg.ASR.ActiveModel)
+		log.Fatalf("[ASR] Unknown active_model: %q (valid: qwen3, kitten, nemotron, omnilingual, transducer)", cfg.ASR.ActiveModel)
 	}
 
 	// The streaming recognizer runs on its own goroutine. This is the
@@ -553,6 +585,42 @@ func main() {
 	}
 
 	_ = fallbackOfflineRecognizer // used in dual-mode audio processing below
+
+	// decodeOffline transcribes one buffered utterance with whichever
+	// offline engine is active (Kitten pure-Go, or a sherpa recognizer).
+	decodeOffline := func(samples []float32) string {
+		if kittenEngine != nil {
+			text, err := kittenEngine.Transcribe(samples)
+			if err != nil {
+				log.Printf("[ASR] Kitten transcribe error: %v", err)
+				return ""
+			}
+			return text
+		}
+		if offlineRecognizer == nil {
+			return ""
+		}
+		offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
+		defer sherpa.DeleteOfflineStream(offlineStream)
+		// Set language for models that support it (qwen3, omnilingual)
+		var lang string
+		switch cfg.ASR.ActiveModel {
+		case "qwen3":
+			lang = cfg.ASR.Qwen3.Language
+		case "omnilingual":
+			lang = cfg.ASR.Omnilingual.Language
+		}
+		if lang != "" && lang != "auto" {
+			offlineStream.SetOption("language", lang)
+		}
+		offlineStream.AcceptWaveform(16000, samples)
+		offlineRecognizer.Decode(offlineStream)
+		result := offlineStream.GetResult()
+		if result != nil {
+			return result.Text
+		}
+		return ""
+	}
 
 	// 4. Initialize TTS
 	usingCustomPocket := cfg.TTS.ActiveModel == "pocket" && cfg.TTS.Pocket.Bundle != ""
@@ -2017,7 +2085,7 @@ func main() {
 				finalizeTurn()
 				return
 			}
-		} else if offlineRecognizer != nil {
+		} else if offlineRecognizer != nil || kittenEngine != nil {
 			// Safety cap: force finalization if buffer grows too large
 			if len(sessionSamples) >= offlineASRMaxSamples {
 				log.Printf("[ASR] WARNING: Offline buffer exceeded %d samples (%.0fs). Forcing finalization.",
@@ -2025,25 +2093,10 @@ func main() {
 				// Force a VAD end-of-segment to trigger processing
 				// by adding a synthetic silence chunk won't help — instead
 				// just process what we have
-				if offlineRecognizer != nil && len(sessionSamples) > 0 {
+				if len(sessionSamples) > 0 {
 					log.Printf("[ASR] Processing oversized segment with %s...\n", cfg.ASR.ActiveModel)
-					offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
-					// Set language for models that support it (qwen3, omnilingual)
-					var lang string
-					switch cfg.ASR.ActiveModel {
-					case "qwen3":
-						lang = cfg.ASR.Qwen3.Language
-					case "omnilingual":
-						lang = cfg.ASR.Omnilingual.Language
-					}
-					if lang != "" && lang != "auto" {
-						offlineStream.SetOption("language", lang)
-					}
-					offlineStream.AcceptWaveform(16000, sessionSamples)
-					offlineRecognizer.Decode(offlineStream)
-					result := offlineStream.GetResult()
-					if result != nil && result.Text != "" {
-						sessionText = result.Text
+					if text := decodeOffline(sessionSamples); text != "" {
+						sessionText = text
 						log.Printf("[USER] %s", strings.TrimSpace(sessionText))
 						if agentBridge != nil {
 							go agentBridge.PublishTranscription(sessionText)
@@ -2051,7 +2104,6 @@ func main() {
 							workerChan <- Task{Text: sessionText, IsReasoning: false}
 						}
 					}
-					sherpa.DeleteOfflineStream(offlineStream)
 				}
 				sessionSamples = nil
 				sessionText = ""
@@ -2081,27 +2133,9 @@ func main() {
 				// Draining is still required — an unpopped segment keeps the
 				// follow-up gate armed against stale state.
 				continue
-			} else if offlineRecognizer != nil {
+			} else if offlineRecognizer != nil || kittenEngine != nil {
 				log.Printf("\n[ASR] Processing segment with %s...\n", cfg.ASR.ActiveModel)
-				offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
-				// Set language for models that support it (qwen3, omnilingual)
-				var lang string
-				switch cfg.ASR.ActiveModel {
-				case "qwen3":
-					lang = cfg.ASR.Qwen3.Language
-				case "omnilingual":
-					lang = cfg.ASR.Omnilingual.Language
-				}
-				if lang != "" && lang != "auto" {
-					offlineStream.SetOption("language", lang)
-				}
-				offlineStream.AcceptWaveform(16000, sessionSamples)
-				offlineRecognizer.Decode(offlineStream)
-				result := offlineStream.GetResult()
-				if result != nil {
-					sessionText = result.Text
-				}
-				sherpa.DeleteOfflineStream(offlineStream)
+				sessionText = decodeOffline(sessionSamples)
 				sessionSamples = nil
 			}
 

@@ -70,7 +70,7 @@ vad:
   max_speech_duration: 10.0
 
 asr:
-  # Active model: "qwen3" | "nemotron" | "omnilingual" | "transducer"
+  # Active model: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
   #
   # "nemotron" is the streaming transducer: it decodes while the user is still
   # talking, so partial transcripts exist mid-sentence and a turn can end
@@ -119,6 +119,17 @@ asr:
     tokenizer: "tokenizer"
     language: "en"
     decoding_method: "greedy_search"
+
+  # Kitten-ASR small enhanced (offline; pure-Go safetensors engine, no
+  # sherpa-onnx). model_dir holds KittenML's quantized.safetensors +
+  # quant_meta.json (INT4) or model.safetensors (BF16). Emits enriched
+  # transcripts; Mai strips the markup to plain text.
+  kitten:
+    model_dir: "kittenasr"
+    weights: "quantized.safetensors"
+    tokenizer: ""
+    language: "English"
+    max_new_tokens: 448
 
   # Nemotron 3.5 (streaming transducer, 40 languages, Hindi supported).
   # model_dir selects the latency variant; the suffix in the directory name

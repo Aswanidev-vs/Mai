@@ -44,7 +44,7 @@ type Config struct {
 		NumThreads         int     `yaml:"num_threads"`
 	} `yaml:"vad"`
 	ASR struct {
-		// ActiveModel selects which model to use: "qwen3" | "nemotron" | "omnilingual" | "transducer"
+		// ActiveModel selects which model to use: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
 		ActiveModel string `yaml:"active_model"`
 		Provider    string `yaml:"provider"` // "cpu", "cuda", "coreml", "opencl"
 		NumThreads  int    `yaml:"num_threads"`
@@ -90,6 +90,17 @@ type Config struct {
 			Language       string `yaml:"language"`
 			DecodingMethod string `yaml:"decoding_method"`
 		} `yaml:"qwen3"`
+
+		// Kitten-ASR small enhanced (offline, pure-Go safetensors engine;
+		// KittenML INT4 quantized.safetensors + quant_meta.json, or the BF16
+		// model.safetensors). Runs without sherpa-onnx/ONNX Runtime.
+		Kitten struct {
+			ModelDir     string `yaml:"model_dir"`
+			Weights      string `yaml:"weights"`        // default "quantized.safetensors"
+			Tokenizer    string `yaml:"tokenizer"`      // default: <model_dir>/tokenizer, else <model_dir>
+			Language     string `yaml:"language"`       // full name ("English") forces the scaffold; "auto"/"" = detect
+			MaxNewTokens int    `yaml:"max_new_tokens"` // default 448
+		} `yaml:"kitten"`
 
 		// Nemotron 3.5 (streaming transducer, 40 languages).
 		// model_dir selects the latency variant (e.g. ...-560ms-... vs ...-1120ms-...);
