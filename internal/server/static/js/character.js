@@ -97,13 +97,25 @@ const WEIGHT_SPINE_COUNTER_YAW_MAX = 0.012;
 const WEIGHT_CHEST_YAW_MAX = 0.006;
 const WEIGHT_DAMP_LAMBDA = 0.4;         // slow (seconds) shift, never a step
 // Arm life: relaxation + per-arm lagged sway read from the current pose.
-const ARM_RELAX_PITCH = 0.025;          // gentle forward settle of the upper arm
-const ARM_RELAX_DROP_Z = 0.018;         // slight inward drop (mirrored per side)
-const ARM_SWAY_PITCH_MAX = 0.02;
-const ARM_SWAY_ROLL_MAX = 0.015;
-const FOREARM_SWAY_MAX = 0.012;         // secondary, follows the upper arm lagged
-const HAND_SWAY_MAX = 0.006;
+const ARM_RELAX_PITCH = 0.05;           // gentle forward settle of the upper arm
+const ARM_RELAX_DROP_Z = 0.045;         // slight inward drop (mirrored per side)
+const ARM_SWAY_PITCH_MAX = 0.032;
+const ARM_SWAY_ROLL_MAX = 0.024;
+const FOREARM_SWAY_MAX = 0.02;          // secondary, follows the upper arm lagged
+const HAND_SWAY_MAX = 0.012;
 const SHOULDER_SWAY_MAX = 0.006;
+// Palm orientation, elbow bend and finger curl, measured from the model's
+// own rest geometry at load (_measureHands): palms turn from forward-facing
+// to facing the thighs, elbows keep a relaxed bend, fingers curl slightly.
+// Without these the hands read as stiff mannequin paddles.
+const PALM_TWIST_FRAC = 0.85;           // fraction of measured palm-inward angle applied
+const PALM_TWIST_MAX = 1.25;            // rad cap on palm twist
+const ELBOW_BEND_L = 0.20;              // relaxed elbow bend, left
+const ELBOW_BEND_R = 0.27;              // right bends a touch more (breaks mirror symmetry)
+const FINGER_CURL_PROX = 0.17;
+const FINGER_CURL_MID = 0.21;
+const FINGER_CURL_DIST = 0.17;
+const THUMB_CURL = 0.13;
 // Arm sway springs: lightly damped so the forearm lags the upper arm.
 const ARM_SPRING_STIFFNESS = 9;
 const ARM_SPRING_DAMPING = 2 * Math.sqrt(ARM_SPRING_STIFFNESS); // near-critical
@@ -2841,7 +2853,7 @@ class CharacterRenderer {
         }
     }
 
-    _applyIdleBone(name, x, y, z) {
+    _applyIdleBone(name, x, y, z, axis, angle) {
         const node = this._idleBones?.[name];
         if (!node) return;
         // Restore the authored base only on bones nothing is driving right
@@ -2855,6 +2867,121 @@ class CharacterRenderer {
         }
         _idleEuler.set(x, y, z);
         _idleQuat.setFromEuler(_idleEuler);
+        node.quaternion.multiply(_idleQuat);
+        if (axis && angle) {
+            _idleQuat.setFromAxisAngle(axis, angle);
+            node.quaternion.multiply(_idleQuat);
+        }
+    }
+
+    // Measure palm twist / elbow bend / finger curl axes from the model's
+    // own rest geometry (called lazily on first idle update). Palm normal
+    // is cross(fingerDir, thumbDir) at the hand, flipped to face forward;
+    // twist is the signed angle from that normal to inward (toward the
+    // midline) around the arm axis. Curl axes rotate each fingertip toward
+    // the palm. Everything degrades to no-ops when bones are missing.
+    _measureHands() {
+        if (this._handMeasure) return;
+        this._handMeasure = { twist: {}, elbow: {}, fingers: [] };
+        try {
+            const h = this.vrm?.humanoid;
+            if (!h) return;
+            this.vrm.scene.updateMatrixWorld(true);
+            const V = THREE.Vector3;
+            const wp = (n) => n ? n.getWorldPosition(new V()) : null;
+            const wqi = (n) => n ? n.getWorldQuaternion(new THREE.Quaternion()).invert() : null;
+            const hips = h.getNormalizedBoneNode('hips');
+            const fwd = new V(0, 0, 1);
+            if (hips) fwd.applyQuaternion(wq(hips));
+            const hipsX = hips ? wp(hips).x : 0;
+            for (const side of ['left', 'right']) {
+                const upper = h.getNormalizedBoneNode(side + 'UpperArm');
+                const fore = h.getNormalizedBoneNode(side + 'LowerArm');
+                const hand = h.getNormalizedBoneNode(side + 'Hand');
+                const mid = h.getNormalizedBoneNode(side + 'MiddleProximal');
+                const thumb = h.getNormalizedBoneNode(side + 'ThumbMetacarpal')
+                    || h.getNormalizedBoneNode(side + 'ThumbProximal');
+                if (!upper || !fore || !hand || !mid || !thumb) continue;
+                const handPos = wp(hand);
+                const fDir = wp(mid).sub(handPos);
+                if (fDir.lengthSq() < 1e-10) continue;
+                fDir.normalize();
+                const tDir = wp(thumb).sub(handPos);
+                if (tDir.lengthSq() < 1e-10) continue;
+                tDir.normalize();
+                const palmN = new V().crossVectors(fDir, tDir);
+                if (palmN.lengthSq() < 1e-10) continue;
+                palmN.normalize();
+                if (palmN.dot(fwd) < 0) palmN.negate();
+                const sideSign = handPos.x - hipsX >= 0 ? 1 : -1;
+                const inward = new V(-sideSign, 0, 0);
+                const axisW = wp(fore).sub(wp(upper));
+                if (axisW.lengthSq() < 1e-10) continue;
+                axisW.normalize();
+                const sin = new V().crossVectors(palmN, inward).dot(axisW);
+                const cos = palmN.dot(inward);
+                let ang = Math.atan2(sin, cos) * PALM_TWIST_FRAC;
+                ang = Math.max(-PALM_TWIST_MAX, Math.min(PALM_TWIST_MAX, ang));
+                const axisLocal = axisW.clone().applyQuaternion(wqi(upper));
+                this._handMeasure.twist[side + 'UpperArm'] = { axisLocal, angle: ang };
+
+                const bendAxisW = new V().crossVectors(axisW, fwd);
+                if (bendAxisW.lengthSq() > 1e-10) {
+                    bendAxisW.normalize();
+                    this._handMeasure.elbow[side] = {
+                        axisLocal: bendAxisW.applyQuaternion(wqi(fore)),
+                        amt: side === 'left' ? ELBOW_BEND_L : ELBOW_BEND_R,
+                    };
+                }
+
+                const specs = [
+                    [side + 'ThumbMetacarpal', side + 'ThumbProximal', THUMB_CURL * 0.7],
+                    [side + 'ThumbProximal', side + 'ThumbDistal', THUMB_CURL],
+                    [side + 'ThumbDistal', null, THUMB_CURL * 0.8],
+                ];
+                for (const fn of ['Index', 'Middle', 'Ring', 'Little']) {
+                    specs.push([side + fn + 'Proximal', side + fn + 'Intermediate', FINGER_CURL_PROX]);
+                    specs.push([side + fn + 'Intermediate', side + fn + 'Distal', FINGER_CURL_MID]);
+                    specs.push([side + fn + 'Distal', null, FINGER_CURL_DIST]);
+                }
+                for (const [boneName, nextName, amt] of specs) {
+                    const node = h.getNormalizedBoneNode(boneName);
+                    if (!node) continue;
+                    const nodePos = wp(node);
+                    const nextNode = nextName ? h.getNormalizedBoneNode(nextName) : null;
+                    let dirW;
+                    if (nextNode) {
+                        dirW = wp(nextNode).sub(nodePos);
+                    } else {
+                        dirW = nodePos.clone().sub(wp(node.parent));
+                    }
+                    if (dirW.lengthSq() < 1e-10) continue;
+                    dirW.normalize();
+                    const axisW2 = new V().crossVectors(dirW, palmN.clone().negate());
+                    if (axisW2.lengthSq() < 1e-10) continue;
+                    axisW2.normalize();
+                    this._handMeasure.fingers.push({
+                        name: boneName, node,
+                        axisLocal: axisW2.applyQuaternion(wqi(node)),
+                        amt, base: node.quaternion.clone(),
+                        phase: this._handMeasure.fingers.length * 0.7 + (side === 'right' ? 1.3 : 0),
+                    });
+                }
+            }
+        } catch (e) {
+            this._handMeasure = { twist: {}, elbow: {}, fingers: [] };
+        }
+    }
+
+    _applyFingerCurl(m, scale) {
+        const node = m.node;
+        if (!node) return;
+        const drivenNow = this._idleDriven?.has(node.name)
+            || (this._currentAction && this._actionDrivenNodes.has(node.name));
+        if (drivenNow) return;
+        node.quaternion.copy(m.base);
+        const amt = m.amt * scale * (1 + 0.10 * Math.sin(this._noiseT * 0.8 + m.phase));
+        _idleQuat.setFromAxisAngle(m.axisLocal, amt);
         node.quaternion.multiply(_idleQuat);
     }
 
@@ -2983,22 +3110,40 @@ class CharacterRenderer {
 
         // Arms: relaxation settle + per-arm lagged sway on top of the pose
         // the clip/base quaternion already holds (read at runtime, never a
-        // hardcoded arm angle). Forearms follow smaller and later.
+        // hardcoded arm angle). Forearms follow smaller and later. Palm
+        // twist, elbow bend and finger curl are measured from rest geometry
+        // (_measureHands) so the hands hang palms-in with relaxed fingers
+        // instead of flat-forward mannequin paddles.
+        this._measureHands();
+        const twistL = this._handMeasure?.twist?.['leftUpperArm'];
+        const twistR = this._handMeasure?.twist?.['rightUpperArm'];
+        const elbowL = this._handMeasure?.elbow?.['left'];
+        const elbowR = this._handMeasure?.elbow?.['right'];
         this._stepArmSprings(this._armSpringL, this._foreSpringL, 11, delta, scale);
         const armL = this._armOut;
         this._applyIdleBone('leftUpperArm',
-            ARM_RELAX_PITCH * scale + armL.ux, 0, -ARM_RELAX_DROP_Z * scale - armL.uz);
-        this._applyIdleBone('leftLowerArm', armL.fx, 0, -armL.fz);
+            ARM_RELAX_PITCH * scale + armL.ux, 0, -ARM_RELAX_DROP_Z * scale - armL.uz,
+            twistL?.axisLocal, (twistL?.angle || 0) * scale);
+        this._applyIdleBone('leftLowerArm', armL.fx, 0, -armL.fz,
+            elbowL?.axisLocal, (elbowL?.amt || 0) * scale);
         this._applyIdleBone('leftHand', 0, 0,
             proceduralNoise(this._noiseT * 0.59, 53) * HAND_SWAY_MAX * scale);
 
         this._stepArmSprings(this._armSpringR, this._foreSpringR, 23, delta, scale);
         const armR = this._armOut;
         this._applyIdleBone('rightUpperArm',
-            ARM_RELAX_PITCH * scale + armR.ux, 0, ARM_RELAX_DROP_Z * scale + armR.uz);
-        this._applyIdleBone('rightLowerArm', armR.fx, 0, armR.fz);
+            ARM_RELAX_PITCH * scale + armR.ux, 0, ARM_RELAX_DROP_Z * scale + armR.uz,
+            twistR?.axisLocal, (twistR?.angle || 0) * scale);
+        this._applyIdleBone('rightLowerArm', armR.fx, 0, armR.fz,
+            elbowR?.axisLocal, (elbowR?.amt || 0) * scale);
         this._applyIdleBone('rightHand', 0, 0,
             proceduralNoise(this._noiseT * 0.57, 59) * HAND_SWAY_MAX * scale);
+
+        if (this._handMeasure?.fingers) {
+            for (const m of this._handMeasure.fingers) {
+                this._applyFingerCurl(m, scale);
+            }
+        }
     }
 
     // ── Procedural Hair Sway ──

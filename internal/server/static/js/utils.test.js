@@ -127,7 +127,9 @@ test('procedural idle amplitudes in character.js stay human-scale', () => {
     assert.ok(num('BREATH_RATE_MIN_BPM') >= 10 && num('BREATH_RATE_MIN_BPM') <= 14);
     assert.ok(num('BREATH_RATE_MAX_BPM') >= 14 && num('BREATH_RATE_MAX_BPM') <= 18);
     assert.ok(num('WEIGHT_SHIFT_X_MAX') >= 0.01 && num('WEIGHT_SHIFT_X_MAX') <= 0.02);
-    assert.ok(num('ARM_SWAY_PITCH_MAX') <= 0.03);
+    // Arm sway was raised (0.02 -> 0.032) when palm twist/elbow bend/finger
+    // curl were added: the sway alone was sub-perceptual (~1 deg).
+    assert.ok(num('ARM_SWAY_PITCH_MAX') <= 0.035);
     assert.ok(num('FOREARM_SWAY_MAX') < num('ARM_SWAY_PITCH_MAX'));
     assert.ok(num('HEAD_GAZE_YAW_MAX') <= 0.25);
     assert.equal(num('LIP_ENVELOPE_ATTACK_MS'), 30);
