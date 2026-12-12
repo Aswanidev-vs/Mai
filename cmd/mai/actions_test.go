@@ -315,6 +315,139 @@ func TestTypeTextKeepsConjunctions(t *testing.T) {
 	}
 }
 
+func TestActionParserCompanionGestures(t *testing.T) {
+	parser := NewActionParser()
+
+	tests := []struct {
+		name   string
+		input  string
+		action string // raw captured gesture (normalised at Execute time)
+	}{
+		{name: "bare jump", input: "jump", action: "jump"},
+		{name: "jump with punctuation", input: "Jump!", action: "Jump"},
+		{name: "please wave", input: "please wave", action: "wave"},
+		{name: "mai prefix", input: "Mai, spin", action: "spin"},
+		{name: "do a backflip", input: "do a backflip", action: "backflip"},
+		{name: "do a flip synonym", input: "do a flip", action: "flip"},
+		{name: "back flip spaced", input: "do a back flip", action: "back flip"},
+		{name: "twirl synonym", input: "twirl", action: "twirl"},
+		{name: "take a bow", input: "take a bow", action: "bow"},
+		{name: "bow for me", input: "bow for me", action: "bow"},
+		{name: "wave to me", input: "wave to me", action: "wave"},
+		{name: "clap", input: "clap", action: "clap"},
+		{name: "walk", input: "walk", action: "walk"},
+		{name: "run", input: "run", action: "run"},
+		{name: "dance", input: "dance", action: "dance"},
+		{name: "do a dance", input: "do a dance", action: "dance"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			action := parser.Parse(tc.input)
+			if action.Type != ActionCompanion {
+				t.Fatalf("%q: expected ActionCompanion, got %s (%v)", tc.input, action.Type, action.Params)
+			}
+			if got, _ := action.Params["action"].(string); got != tc.action {
+				t.Fatalf("%q: captured action = %q, want %q", tc.input, got, tc.action)
+			}
+			if action.RequiresConfirm {
+				t.Fatalf("%q: a gesture must not require confirmation", tc.input)
+			}
+		})
+	}
+
+	// A gesture named in a later clause of a multi-sentence utterance still
+	// parses via ParseFromAnywhere.
+	action := parser.ParseFromAnywhere("Hey there. Jump.")
+	if action.Type != ActionCompanion {
+		t.Fatalf("ParseFromAnywhere(%q) = %s, want ActionCompanion", "Hey there. Jump.", action.Type)
+	}
+}
+
+// TestCompanionGesturesDoNotSwallowConversation pins the conservative
+// anchoring: gestures embedded in ordinary speech stay conversation.
+func TestCompanionGesturesDoNotSwallowConversation(t *testing.T) {
+	parser := NewActionParser()
+
+	for _, input := range []string{
+		"run the installer",
+		"walk to the store please",
+		"I love to dance",
+		"let's dance tonight",
+		"wave your hands in the air",
+		"jump over the lazy dog",
+		"she can spin a web",
+	} {
+		if action := parser.ParseFromAnywhere(input); action.Type == ActionCompanion {
+			t.Fatalf("%q parsed as a companion gesture, want conversation fallthrough", input)
+		}
+	}
+
+	// Body-carrying commands keep ownership of the word after them.
+	if action := parser.Parse("type dance"); action.Type != ActionTypeText {
+		t.Fatalf("%q = %s, want ActionTypeText", "type dance", action.Type)
+	}
+}
+
+func TestCompanionActionExecutionPublishesGesture(t *testing.T) {
+	// Nil Automation on purpose: a gesture must never touch the OS layer.
+	executor := NewActionExecutor(nil)
+	var published []string
+	executor.SetCompanionActionPublisher(func(action string) {
+		published = append(published, action)
+	})
+
+	tests := []struct {
+		input    string
+		gesture  string
+		feedback string
+	}{
+		{input: "jump", gesture: "jump", feedback: "Jumping!"},
+		{input: "do a flip", gesture: "backflip", feedback: "Flipping!"},
+		{input: "twirl", gesture: "spin", feedback: "Spinning!"},
+		{input: "take a bow", gesture: "bow", feedback: "Bowing!"},
+		{input: "please wave", gesture: "wave", feedback: "Waving!"},
+	}
+
+	for _, tc := range tests {
+		published = nil
+		executed, feedback, err := executor.ParseAndExecute(tc.input)
+		if err != nil {
+			t.Fatalf("%q: ParseAndExecute error: %v", tc.input, err)
+		}
+		if !executed {
+			t.Fatalf("%q: not executed", tc.input)
+		}
+		if feedback != tc.feedback {
+			t.Fatalf("%q: feedback = %q, want %q", tc.input, feedback, tc.feedback)
+		}
+		if len(published) != 1 || published[0] != tc.gesture {
+			t.Fatalf("%q: published = %v, want [%s]", tc.input, published, tc.gesture)
+		}
+	}
+
+	// An unknown gesture reaching Execute directly is an error, never a
+	// publish of an unvalidated string to the renderers.
+	published = nil
+	if _, err := executor.Execute(Action{
+		Type:   ActionCompanion,
+		Params: map[string]interface{}{"action": "fly"},
+	}); err == nil {
+		t.Fatal("Execute(companion fly) succeeded, want error for unknown gesture")
+	}
+	if len(published) != 0 {
+		t.Fatalf("unknown gesture published %v, want nothing", published)
+	}
+
+	// With no publisher wired (no companion bus), execution still
+	// acknowledges vocally instead of failing.
+	unwired := NewActionExecutor(nil)
+	executed, feedback, err := unwired.ParseAndExecute("clap")
+	if err != nil || !executed || feedback != "Clapping!" {
+		t.Fatalf("unwired clap: executed=%v feedback=%q err=%v, want vocal acknowledgement only", executed, feedback, err)
+	}
+}
+
 func TestMessageBodyKeepsTrailingPunctuation(t *testing.T) {
 	parser := NewActionParser()
 

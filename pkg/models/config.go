@@ -44,7 +44,7 @@ type Config struct {
 		NumThreads         int     `yaml:"num_threads"`
 	} `yaml:"vad"`
 	ASR struct {
-		// ActiveModel selects which model to use: "qwen3" | "nemotron" | "omnilingual" | "transducer"
+		// ActiveModel selects which model to use: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
 		ActiveModel string `yaml:"active_model"`
 		Provider    string `yaml:"provider"` // "cpu", "cuda", "coreml", "opencl"
 		NumThreads  int    `yaml:"num_threads"`
@@ -76,7 +76,7 @@ type Config struct {
 		// Dual-model: use a secondary offline model for unsupported languages
 		DualMode struct {
 			Enabled           bool     `yaml:"enabled"`
-			FallbackModel     string   `yaml:"fallback_model"`     // "qwen3" | "omnilingual"
+			FallbackModel     string   `yaml:"fallback_model"`     // "qwen3" | "kitten" | "omnilingual"
 			FallbackLanguages []string `yaml:"fallback_languages"` // e.g. ["ml"] for Malayalam
 		} `yaml:"dual_mode"`
 
@@ -90,6 +90,18 @@ type Config struct {
 			Language       string `yaml:"language"`
 			DecodingMethod string `yaml:"decoding_method"`
 		} `yaml:"qwen3"`
+
+		// Kitten-ASR small enhanced (offline, pure-Go safetensors engine;
+		// KittenML INT4 quantized.safetensors + quant_meta.json, or the BF16
+		// model.safetensors). Runs without sherpa-onnx/ONNX Runtime.
+		Kitten struct {
+			ModelDir     string `yaml:"model_dir"`
+			Weights      string `yaml:"weights"`        // default "quantized.safetensors"
+			Tokenizer    string `yaml:"tokenizer"`      // default: <model_dir>/tokenizer, else <model_dir>
+			Language     string `yaml:"language"`       // full name ("English") forces the scaffold; "auto"/"" = detect
+			Accent       string `yaml:"accent"`         // enriched [Accent='...'] tag, e.g. "indian-english"; "" = model's own
+			MaxNewTokens int    `yaml:"max_new_tokens"` // default 448
+		} `yaml:"kitten"`
 
 		// Nemotron 3.5 (streaming transducer, 40 languages).
 		// model_dir selects the latency variant (e.g. ...-560ms-... vs ...-1120ms-...);
@@ -152,6 +164,13 @@ type Config struct {
 		// by default because per-sentence pitch changes trade vocal consistency
 		// for expression, and consistency is what makes a clone recognisable.
 		PitchShift bool `yaml:"pitch_shift"`
+		// Humanize adds per-sentence micro-variation to TTS delivery: speed
+		// jittered by up to ±2.5% and, only when pitch shaping is on, pitch by
+		// up to ±1.5%. The jitter is seeded by (turn, sentence index), so it is
+		// deterministic — replaying a turn sounds identical. It changes no
+		// words and inserts no silence. nil means enabled; false restores the
+		// exact legacy emotion/style parameters for every sentence.
+		Humanize *bool `yaml:"humanize"`
 		// ExciterAmount mixes synthesised harmonics of the voice's presence band
 		// into the air band, restoring perceived brightness on a band-limited
 		// model (Pocket is 24 kHz, so it has no real top end). 0 = off.
@@ -251,6 +270,7 @@ type Config struct {
 		LocalModel       string `yaml:"local_model"`        // Model for local provider (Ollama)
 		Think            *bool  `yaml:"think"`              // Ollama think mode: false disables reasoning, nil = use model default
 		NumCtx           int    `yaml:"num_ctx"`            // Ollama context window; 0 = Ollama default (4096 on small GPUs)
+		NumGPU           int    `yaml:"num_gpu"`            // Ollama GPU layers (-ngl); 999 = all layers, 0 = auto by VRAM heuristic
 		ChatHistoryTurns int    `yaml:"chat_history_turns"` // Verbatim user/assistant pairs sent to the chat API; 0 = 10
 
 		// Sampling controls generation behavior (temperature, top_p, max_tokens).

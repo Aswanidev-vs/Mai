@@ -117,7 +117,13 @@ type renderer struct {
 	prev      playbackState // outgoing clip during a crossfade
 	blendFrom []nodeTRS
 	blink     *blinkState
-	actions   []playbackState
+	act       actionPlayer    // physical actions over the base clip (actions.go)
+	idleProc  *proceduralIdle // additive breathing/sway/arm-life layer (idle.go)
+
+	// Action locomotion intent (walk/run actions): re-applied each frame
+	// after the autopilot because handleInput rewrites Walk() from the keys.
+	actionWalk              actionWalkIntent
+	autopilotActionCooldown float32
 
 	// Desktop physics (Phase 6).
 	body      *Body
@@ -135,6 +141,13 @@ type renderer struct {
 	companion *companionState
 }
 
+// actionWalkIntent is a persistent walk/run action request.
+type actionWalkIntent struct {
+	on  bool
+	dir int
+	run bool
+}
+
 // rendererOptions configures one renderer instance.
 type rendererOptions struct {
 	window    *nativeWindow
@@ -149,8 +162,10 @@ type rendererOptions struct {
 	walk      *animationClip
 	walkLeft  *animationClip
 	walkRight *animationClip
-	seek      float32
-	samples   uint32
+	// Optional physical-action clips (jump/wave/clap/dance); any may be nil.
+	actionClips actionLibrary
+	seek        float32
+	samples     uint32
 }
 
 func newRenderer(opts rendererOptions) (*renderer, error) {
@@ -160,6 +175,7 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		presentFrame: opts.present, charData: opts.character,
 		samples:    opts.samples,
 		blink:      newBlinkState(uint32(time.Now().UnixNano())),
+		idleProc:   newProceduralIdle(uint32(time.Now().UnixNano()) ^ 0x51ab3d9e),
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 		events:     make(chan interactionEvent, 16),
 	}
@@ -170,6 +186,7 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 	r.walkClip = opts.walk
 	r.walkLeftClip = opts.walkLeft
 	r.walkRightClip = opts.walkRight
+	r.act.lib = opts.actionClips
 	if err := r.init(); err != nil {
 		r.destroy()
 		return nil, err
@@ -517,6 +534,10 @@ func (r *renderer) draw(angle float32) error {
 			}
 			r.autopilot.Update(dt, r.body, surf, desktopBounds(), suspended)
 		}
+		// A core-requested walk/run intent re-asserts itself after the
+		// autopilot (handleInput already rewrote Walk() from the keys, and
+		// key input clears the intent, so the user always wins).
+		r.applyActionLocomotion()
 		r.stepPhysics(dt, surf)
 	}
 	if r.window != nil && r.window.minimized() {

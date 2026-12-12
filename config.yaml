@@ -70,14 +70,14 @@ vad:
   max_speech_duration: 10.0
 
 asr:
-  # Active model: "qwen3" | "nemotron" | "omnilingual" | "transducer"
+  # Active model: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
   #
   # "nemotron" is the streaming transducer: it decodes while the user is still
   # talking, so partial transcripts exist mid-sentence and a turn can end
   # ~1.7s after they stop instead of after the whole utterance is re-decoded.
   # "qwen3" remains available and is still the offline path — it decodes one
   # complete utterance and emits exactly one final transcript.
-  active_model: "nemotron"
+  active_model: "kitten"
   provider: "cpu"  # "cpu" | "cuda" (NVIDIA GPU) | "coreml" (macOS) | "opencl"
   num_threads: 2
   debug: 0
@@ -107,7 +107,7 @@ asr:
   # Dual-model: use a secondary offline model for unsupported languages
   dual_mode:
     enabled: false
-    fallback_model: "omnilingual"  # "qwen3" | "omnilingual"
+    fallback_model: "omnilingual"  # "qwen3" | "kitten" | "omnilingual"
     fallback_languages: ["ml"]     # Languages that trigger fallback (e.g. "ml" = Malayalam)
 
   # Qwen3-ASR (offline, LLM-based, 30+ languages)
@@ -119,6 +119,18 @@ asr:
     tokenizer: "tokenizer"
     language: "en"
     decoding_method: "greedy_search"
+
+  # Kitten-ASR small enhanced (offline; pure-Go safetensors engine, no
+  # sherpa-onnx). model_dir holds KittenML's quantized.safetensors +
+  # quant_meta.json (INT4) or model.safetensors (BF16). Emits enriched
+  # transcripts; Mai strips the markup to plain text.
+  kitten:
+    model_dir: "kittenasr"
+    weights: "quantized.safetensors"
+    tokenizer: ""
+    language: "English"
+    accent: "indian-english"
+    max_new_tokens: 448
 
   # Nemotron 3.5 (streaming transducer, 40 languages, Hindi supported).
   # model_dir selects the latency variant; the suffix in the directory name
@@ -214,6 +226,13 @@ tts:
   # recognised by its consistency. Turn on if you want the style's pitch
   # ("calm" = 0.95, "warm" = 1.05) to actually shape the voice.
   pitch_shift: false
+  # humanize: per-sentence micro-variation so consecutive sentences do not all
+  # land at exactly the same speed. Speed is jittered ±2.5% and pitch ±1.5%
+  # (pitch only takes effect when pitch_shift above is on), seeded by
+  # (turn, sentence index) — deterministic per replay, no word changes, no
+  # inserted silence. Set false for the exact legacy emotion/style parameters
+  # on every sentence.
+  humanize: true
   # exciter_amount: brightness. Pocket is a 24 kHz model, so everything above
   # ~12 kHz is simply absent — that IS the "dulled / toned down" sound, and no
   # filter or gain can put it back. This synthesises harmonics from the band the
@@ -346,6 +365,12 @@ llm:
   # than fixing personality. 8192 measured to load and run on this machine's
   # 4GB GTX 1650; 4096 fits ~4 decorated turns.
   num_ctx: 4096
+  # num_gpu forces this many layers onto the GPU (llama.cpp -ngl). Ollama's
+  # VRAM heuristic otherwise leaves most layers on the CPU on small cards,
+  # which is the single biggest CPU load in the system. 999 = every layer.
+  # If the model fails to load (VRAM overflow), lower it (e.g. 24 of 32
+  # layers) and verify with `ollama ps` -> PROCESSOR column (want 100% GPU).
+  num_gpu: 999
   # Verbatim user/assistant pairs sent to the chat API for long-conversation
   # continuity (exact words, pronoun resolution, callbacks). Older pairs keep
   # living in summarized working memory. The provider also drops the oldest

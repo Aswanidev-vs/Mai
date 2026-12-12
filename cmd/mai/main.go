@@ -34,6 +34,7 @@ import (
 	"github.com/user/mai/internal/agent"
 	"github.com/user/mai/internal/cognition"
 	"github.com/user/mai/internal/events"
+	"github.com/user/mai/internal/kittenasr"
 	"github.com/user/mai/internal/llm"
 	"github.com/user/mai/internal/memory"
 	"github.com/user/mai/internal/observability"
@@ -59,6 +60,23 @@ import (
 // middle of that gap. See
 // TestBargeIn_UncancelledEchoIsRejectedButInterruptionStillFires.
 const bargeInEchoMaxDefault = 0.7
+
+// bargeLoudThreshold is the energy gate for barge-in: the residual must clear
+// both the configured threshold (cfgVal, already scaled by bargeInMargin at
+// the call site) and 3x the learned room-noise floor. floor is 0 until
+// learnt, in which case the configured threshold alone applies.
+func bargeLoudThreshold(cfgVal, floor float64) float64 {
+	return math.Max(cfgVal, floor*3)
+}
+
+// bargeArmed reports whether a barge-in candidate may accumulate sustain:
+// after the AEC warmup, or earlier when the residual is clearly not her
+// echo. An unconverged canceller leaks her voice at coherence ~0.85-1.0,
+// so a "clearly not echo" bar at half the echo ceiling cannot false-trigger
+// from her own audio, but lets an instant "stop" interrupt from frame one.
+func bargeArmed(warm bool, coherence, echoMax float64) bool {
+	return warm || coherence < echoMax*0.5
+}
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -392,12 +410,43 @@ func main() {
 
 	log.Println("[VAD] Voice activity detector ready")
 
-	// 3. Initialize ASR (supports: qwen3, nemotron, omnilingual, transducer)
+	// 3. Initialize ASR (supports: qwen3, kitten, nemotron, omnilingual, transducer)
 	var recognizer *sherpa.OnlineRecognizer
 	var offlineRecognizer *sherpa.OfflineRecognizer
+	var kittenEngine *kittenasr.Pure
+	var fallbackKitten *kittenasr.Pure
 	var asrStream *sherpa.OnlineStream
 	// Dual-mode fallback
 	var fallbackOfflineRecognizer *sherpa.OfflineRecognizer
+
+	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
+	// both the primary "kitten" model and the dual-mode fallback).
+	loadKittenEngine := func() (*kittenasr.Pure, error) {
+		weightsName := cfg.ASR.Kitten.Weights
+		if weightsName == "" {
+			weightsName = "quantized.safetensors"
+		}
+		tokDir := ""
+		if cfg.ASR.Kitten.Tokenizer != "" {
+			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
+		}
+		// Kitten's scaffold wants a full language name; accept the short
+		// codes used by the other ASR configs ("en").
+		lang := cfg.ASR.Kitten.Language
+		switch strings.ToLower(lang) {
+		case "en":
+			lang = "English"
+		case "auto", "": // auto-detect
+			lang = ""
+		}
+		return kittenasr.LoadPure(kittenasr.PureConfig{
+			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
+			TokenizerDir: tokDir,
+			Language:     lang,
+			Accent:       cfg.ASR.Kitten.Accent,
+			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
+		})
+	}
 
 	switch cfg.ASR.ActiveModel {
 	case "qwen3":
@@ -420,6 +469,14 @@ func main() {
 		}
 		defer sherpa.DeleteOfflineRecognizer(offlineRecognizer)
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
+
+	case "kitten":
+		eng, err := loadKittenEngine()
+		if err != nil {
+			log.Fatalf("[ASR] Failed to load Kitten recognizer: %v", err)
+		}
+		kittenEngine = eng
+		log.Println("[ASR] Offline Kitten recognizer ready (pure-Go safetensors)")
 
 	case "nemotron":
 		asrConfig := sherpa.OnlineRecognizerConfig{}
@@ -505,7 +562,7 @@ func main() {
 		log.Println("[ASR] Streaming Transducer recognizer ready")
 
 	default:
-		log.Fatalf("[ASR] Unknown active_model: %q (valid: qwen3, nemotron, omnilingual, transducer)", cfg.ASR.ActiveModel)
+		log.Fatalf("[ASR] Unknown active_model: %q (valid: qwen3, kitten, nemotron, omnilingual, transducer)", cfg.ASR.ActiveModel)
 	}
 
 	// The streaming recognizer runs on its own goroutine. This is the
@@ -545,6 +602,14 @@ func main() {
 			fbConfig.ModelConfig.Provider = cfg.ASR.Provider
 			fbConfig.DecodingMethod = "greedy_search"
 			fallbackOfflineRecognizer = sherpa.NewOfflineRecognizer(&fbConfig)
+		case "kitten":
+			eng, err := loadKittenEngine()
+			if err != nil {
+				log.Printf("[ASR] Dual-mode Kitten fallback failed to load: %v", err)
+			} else {
+				fallbackKitten = eng
+				log.Println("[ASR] Dual-mode fallback ready: kitten")
+			}
 		}
 		if fallbackOfflineRecognizer != nil {
 			defer sherpa.DeleteOfflineRecognizer(fallbackOfflineRecognizer)
@@ -553,6 +618,64 @@ func main() {
 	}
 
 	_ = fallbackOfflineRecognizer // used in dual-mode audio processing below
+
+	// decodeOffline transcribes one buffered utterance with whichever
+	// offline engine is active (Kitten pure-Go, or a sherpa recognizer).
+	decodeOffline := func(samples []float32) string {
+		if kittenEngine != nil {
+			text, err := kittenEngine.Transcribe(samples)
+			if err != nil {
+				log.Printf("[ASR] Kitten transcribe error: %v", err)
+				return ""
+			}
+			return text
+		}
+		if offlineRecognizer == nil {
+			return ""
+		}
+		offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
+		defer sherpa.DeleteOfflineStream(offlineStream)
+		// Set language for models that support it (qwen3, omnilingual)
+		var lang string
+		switch cfg.ASR.ActiveModel {
+		case "qwen3":
+			lang = cfg.ASR.Qwen3.Language
+		case "omnilingual":
+			lang = cfg.ASR.Omnilingual.Language
+		}
+		if lang != "" && lang != "auto" {
+			offlineStream.SetOption("language", lang)
+		}
+		offlineStream.AcceptWaveform(16000, samples)
+		offlineRecognizer.Decode(offlineStream)
+		result := offlineStream.GetResult()
+		if result != nil {
+			// Dual-mode: if the primary model tagged this utterance with a
+			// fallback language, re-decode it with the Kitten fallback.
+			if fallbackKitten != nil && cfg.ASR.DualMode.Enabled &&
+				langInList(result.Lang, cfg.ASR.DualMode.FallbackLanguages) {
+				if text, err := fallbackKitten.Transcribe(samples); err == nil && text != "" {
+					log.Printf("[ASR] Dual-mode: lang %q routed to Kitten fallback", result.Lang)
+					return text
+				}
+			}
+			return result.Text
+		}
+		return ""
+	}
+
+	// The offline decoder runs on its own goroutine (asr_offline_worker.go):
+	// the pipeline goroutine only submits a copy of the buffered utterance and
+	// polls the result per frame, so a multi-second decode no longer stalls
+	// frame intake. Built only when an offline engine is active. The deferred
+	// Stop runs before the deferred DeleteOfflineRecognizer above frees the
+	// recognizer this worker's decode func closes over.
+	var offlineWorker *offlineASRWorker
+	if offlineRecognizer != nil || kittenEngine != nil {
+		offlineWorker = newOfflineASRWorker(decodeOffline, defaultOfflineASRQueueDepth)
+		defer offlineWorker.Stop()
+		log.Printf("[ASR] Decoupled offline decoder worker ready (queue=%d jobs)", defaultOfflineASRQueueDepth)
+	}
 
 	// 4. Initialize TTS
 	usingCustomPocket := cfg.TTS.ActiveModel == "pocket" && cfg.TTS.Pocket.Bundle != ""
@@ -905,6 +1028,33 @@ func main() {
 
 	log.Printf("[TTS] Synthesizer ready (%s)", cfg.TTS.ActiveModel)
 
+	// Sentence index within the current TTS turn, for humanize jitter seeding
+	// (see tts_humanize.go). speak is called sequentially per turn, so a single
+	// (seq, counter) pair suffices: a new seq resets the counter, and a
+	// superseded turn's counter is simply abandoned. seq==0 (turn-less
+	// one-shots) keeps counting on the same pair.
+	var humanizeMu sync.Mutex
+	var humanizeSeq int64 = -1
+	var humanizeIdx int64
+	nextHumanizeIdx := func(seq int64) int64 {
+		humanizeMu.Lock()
+		defer humanizeMu.Unlock()
+		if seq != humanizeSeq {
+			humanizeSeq = seq
+			humanizeIdx = 0
+		}
+		idx := humanizeIdx
+		humanizeIdx++
+		return idx
+	}
+	// ttsHumanize is the tts.humanize gate (nil = enabled, like the other
+	// *bool switches). False = exact legacy adapter parameters per sentence.
+	ttsHumanize := cfg.TTS.Humanize == nil || *cfg.TTS.Humanize
+	if ttsHumanize {
+		log.Printf("[TTS] Per-sentence humanize jitter on (speed ±%.1f%%, pitch ±%.1f%% when tts.pitch_shift is on)",
+			humanizeSpeedSpread*100, humanizePitchSpread*100)
+	}
+
 	// speak enqueues a sentence for the renderer + streaming player below.
 	// Keeping a single consumer serializes all TTS so sentences never
 	// overlap, and lets barge-in drain the queue.
@@ -914,6 +1064,10 @@ func main() {
 		}
 		if volume == 0 {
 			volume = 1.0
+		}
+		if ttsHumanize {
+			idx := nextHumanizeIdx(seq)
+			speed, pitch = applyHumanize(speed, pitch, seq, idx, true, cfg.TTS.PitchShift)
 		}
 		if seq > 0 {
 			latestTurn.Store(seq)
@@ -928,6 +1082,15 @@ func main() {
 	speakTurn := func(text string, speed, volume, pitch float32, seq int64) {
 		speak(text, speed, volume, pitch, seq)
 		ttsSentCh <- ttsItem{seq: seq, final: true}
+	}
+
+	// effectivePitch is the pitch renderSentence actually applies: shaping
+	// is opt-in, so most sentences run at unity (and can stream chunk-wise).
+	effectivePitch := func(p float32) float32 {
+		if !cfg.TTS.PitchShift || p == 0 {
+			return 1.0
+		}
+		return p
 	}
 
 	// renderSentence synthesizes ONE sentence ahead of playback (prefetch). It
@@ -953,12 +1116,7 @@ func main() {
 		// rather than from the engine's own (very low) output level.
 		// Pitch is only honoured when enabled; otherwise every sentence keeps
 		// the style's constant pitch, which is what keeps a clone recognisable.
-		if !cfg.TTS.PitchShift {
-			pitch = 1.0
-		}
-		if pitch == 0 {
-			pitch = 1.0
-		}
+		pitch = effectivePitch(pitch)
 
 		// Collect the raw engine output first, then run the colour chain once
 		// over the whole sentence: the pitch shifter needs the complete buffer,
@@ -1011,6 +1169,57 @@ func main() {
 		return rendered
 	}
 
+	// synthesizeStream renders one sentence chunk-wise: engine callbacks are
+	// coloured incrementally (streamColour) and forwarded to chunks as they
+	// are produced, so playback starts after the first ~0.5 s of audio instead
+	// of after the whole sentence. Runs on the renderer goroutine; the caller
+	// (renderer loop) must have already handed the player an item carrying
+	// chunks+abort. Sends fail fast when abort closes (player dropped the
+	// item) or the turn is superseded.
+	synthesizeStream := func(text string, speed, volume float32, seq int64, chunks chan<- []float32, abort <-chan struct{}) {
+		if speed == 0 {
+			speed = ttsDefaultSpeed
+		}
+		if volume == 0 {
+			volume = 1.0
+		}
+		volume = float32(math.Max(0.5, math.Min(1.2, float64(volume))))
+		sc := newStreamColour(colourConfig{
+			sampleRate: ttsSampleRate,
+			volume:     volume,
+			pitch:      1.0,
+			outputGain: ttsOutputGain,
+			targetRMS:  voiceTargetRMS,
+			exciter:    exciterCfg,
+		})
+		send := func(c []float32) bool {
+			select {
+			case chunks <- c:
+				return true
+			case <-abort:
+				return false
+			case <-ttsShutdown:
+				return false
+			}
+		}
+		deliver := func(samples []float32) bool {
+			if seq > 0 && seq < latestTurn.Load() {
+				return false
+			}
+			for _, coloured := range sc.push(samples) {
+				if !send(coloured) {
+					return false
+				}
+			}
+			return true
+		}
+		synthesizeFixed(text, speed, volume, 1.0, ttsSampleRate, synthesize, deliver)
+		for _, coloured := range sc.flush() {
+			send(coloured)
+		}
+		close(chunks)
+	}
+
 	// playRendered plays pre-rendered samples, halting immediately if a
 	// barge-in sets stopPlayback mid-utterance. It reports whether the audio
 	// was rendered on the local speaker (and so mirrored to the browser as a
@@ -1019,6 +1228,12 @@ func main() {
 		local := cfg.Audio.TTSPlayLocalAlways || !companionHasClient()
 		if len(samples) == 0 {
 			return local
+		}
+		// Fresh interpolation history per sentence: the shared resampler
+		// otherwise splices the previous sentence's tail into this onset.
+		ttsToBrowserResampler.reset()
+		if !local {
+			ttsToEchoResampler.reset()
 		}
 		// 200 ms of audio at the ENGINE's rate. This was a hardcoded 8820 samples
 		// (200 ms at 44.1 kHz), which is 367 ms of a 24 kHz Pocket buffer, and
@@ -1084,6 +1299,97 @@ func main() {
 			}
 		}
 
+		lastResponseMu.Lock()
+		lastResponseTime = time.Now()
+		lastResponseMu.Unlock()
+		return local
+	}
+
+	// playRenderedStream plays a streaming item as its coloured chunks arrive
+	// from the renderer, slicing them into ~200 ms pieces with the same
+	// publish/device pacing as playRendered. The player owns abort exactly
+	// once: the local generator closes it on return, the browser loop closes
+	// it on exit, and drop paths in the player loop close it for items that
+	// never start playing.
+	playRenderedStream := func(item ttsItem) bool {
+		local := cfg.Audio.TTSPlayLocalAlways || !companionHasClient()
+		chunkFrames := ttsSampleRate / 5
+		if chunkFrames < 1 {
+			chunkFrames = 8820
+		}
+		ttsToBrowserResampler.reset()
+		var acc []float32
+		var total int64 // engine-rate samples consumed, for cumulative duration
+		prosodyDone := false
+		// pullPiece returns the next ~200 ms piece at the engine rate, or nil
+		// once the stream is closed and drained. Single-consumer only.
+		pullPiece := func() []float32 {
+			for len(acc) < chunkFrames {
+				c, ok := <-item.chunks
+				if !ok {
+					break
+				}
+				acc = append(acc, c...)
+			}
+			if len(acc) == 0 {
+				return nil
+			}
+			n := len(acc)
+			if n > chunkFrames {
+				n = chunkFrames
+			}
+			piece := acc[:n]
+			acc = append([]float32(nil), acc[n:]...)
+			total += int64(n)
+			return piece
+		}
+		noteProsody := func(resampled []float32) {
+			if !prosodyDone {
+				prosodyDone = true
+				publishProsody(bus, speechProsody.Analyze(resampled, 44100))
+			}
+		}
+		if local {
+			_ = playAudioStreaming(ctx, 44100, &stopPlayback, func(ch chan<- []float32) {
+				defer close(item.abort)
+				for {
+					if atomic.LoadInt32(&stopPlayback) != 0 {
+						return
+					}
+					piece := pullPiece()
+					if piece == nil {
+						return
+					}
+					resampled := ttsToBrowserResampler.resample(piece)
+					noteProsody(resampled)
+					publishTTSAudioChunk(bus, resampled, 44100, false, true, float64(total)/float64(ttsSampleRate))
+					ch <- resampled
+				}
+			})
+		} else {
+			ttsToEchoResampler.reset()
+			for {
+				if atomic.LoadInt32(&stopPlayback) != 0 {
+					break
+				}
+				piece := pullPiece()
+				if piece == nil {
+					break
+				}
+				refBuffer.Push(ttsToEchoResampler.resample(piece))
+				resampled := ttsToBrowserResampler.resample(piece)
+				noteProsody(resampled)
+				publishTTSAudioChunk(bus, resampled, 44100, false, false, float64(total)/float64(ttsSampleRate))
+				dur := time.Duration(float64(len(piece)) / float64(ttsSampleRate) * float64(time.Second))
+				select {
+				case <-ctx.Done():
+					close(item.abort)
+					return local
+				case <-time.After(dur):
+				}
+			}
+			close(item.abort)
+		}
 		lastResponseMu.Lock()
 		lastResponseTime = time.Now()
 		lastResponseMu.Unlock()
@@ -1183,6 +1489,17 @@ func main() {
 				batchedSeq = item.seq
 			}
 
+			// Unity pitch streams chunk-wise (playback starts at the first
+			// coloured chunk, not after the whole sentence); any real pitch
+			// shift keeps the buffered whole-sentence path below.
+			if math.Abs(float64(effectivePitch(item.pitch)-1)) < pitchShiftDeadZone {
+				chunks := make(chan []float32, 4)
+				abort := make(chan struct{})
+				ttsRenderedCh <- ttsItem{text: text, seq: item.seq, chunks: chunks, abort: abort}
+				synthesizeStream(text, item.speed, item.volume, item.seq, chunks, abort)
+				continue
+			}
+
 			samples := renderSentence(text, item.speed, item.volume, item.pitch, item.seq)
 			if samples == nil {
 				// Superseded while synthesizing.
@@ -1252,6 +1569,9 @@ func main() {
 				if item.seq > 0 && item.seq < latestTurn.Load() {
 					log.Printf("[TTS-PLAYER] Dropping superseded sentence (turn %d < %d): %.60s...",
 						item.seq, latestTurn.Load(), item.text)
+					if item.chunks != nil {
+						close(item.abort) // unblock the renderer's synth sends
+					}
 					continue
 				}
 				if item.seq > playingSeq {
@@ -1275,6 +1595,9 @@ func main() {
 				// turn starts).
 				if turnOpen && atomic.LoadInt32(&stopPlayback) != 0 {
 					log.Printf("[TTS-PLAYER] Turn %d halted, dropping: %.60s...", item.seq, item.text)
+					if item.chunks != nil {
+						close(item.abort)
+					}
 					continue
 				}
 				log.Printf("[TTS-PLAYER] Playing sentence (len=%d, turn=%d): %.80s...", len(item.text), item.seq, item.text)
@@ -1285,7 +1608,9 @@ func main() {
 				atomic.StoreInt32(&isSpeaking, 1)
 				atomic.StoreInt32(&ttsPlaying, 1)
 				publishPhase(bus, "speaking")
-				publishProsody(bus, speechProsody.Analyze(item.samples, 44100))
+				if item.chunks == nil {
+					publishProsody(bus, speechProsody.Analyze(item.samples, 44100))
+				}
 				if !turnOpen {
 					refBuffer.Clear()
 					echoCanceller.Reset()
@@ -1305,7 +1630,11 @@ func main() {
 				// on the same timeline (TTS/LLM streaming sync).
 				publishTranscript(bus, item.text, false)
 				turnOpen = true
-				mirrored = playRendered(item.samples)
+				if item.chunks != nil {
+					mirrored = playRenderedStream(item)
+				} else {
+					mirrored = playRendered(item.samples)
+				}
 				log.Printf("[TTS-PLAYER] Finished playing sentence, queue_depth=%d", len(ttsRenderedCh))
 			}
 		}
@@ -1373,6 +1702,13 @@ func main() {
 	if cfg.Agentic.Enabled {
 		log.Println("[BOOT] Initializing Agentic Architecture...")
 		bus = events.NewBus()
+
+		// Voice-command gestures ("jump", "wave", ...) parsed by the regex
+		// fast path publish companion.action on this same bus, so both the
+		// native overlay and the browser character receive them.
+		executor.SetCompanionActionPublisher(func(action string) {
+			publishCompanionAction(bus, action)
+		})
 
 		// Route desktop automation phases to the overlay through the same bus
 		// that carries companion.action and companion.dance.
@@ -1728,6 +2064,11 @@ func main() {
 	var prosodySamples []float32
 	const prosodyMaxSamples = 16000 * 3 // 3 seconds
 
+	// vadFedPost marks that the current frame was already fed to the VAD by
+	// the post-TTS gate (feedVad), so downstream VAD feeds in the same
+	// frame must not push it a second time (duplicated audio into Silero).
+	var vadFedPost bool
+
 	// resetVAD discards all VAD state for the finished turn: the queued
 	// segments, the circular buffer, and the detector's own internal
 	// speech/silence machine.
@@ -1761,6 +2102,14 @@ func main() {
 	var aecSamples atomic.Uint64
 	var lastASRDropLog time.Time
 
+	// Offline decode in flight on offlineWorker, owned solely by the pipeline
+	// goroutine: set when a job is submitted at a VAD segment end or at the
+	// oversized-buffer force-finalize, cleared when its result is consumed in
+	// runListening or when resetASR abandons the turn.
+	offlinePending := false
+	offlineForced := false
+	offlineGen := uint64(0)
+
 	resetASR := func() {
 		if streaming != nil {
 			streaming.SetEndpointEnabled(false)
@@ -1768,6 +2117,14 @@ func main() {
 		} else if recognizer != nil && asrStream != nil {
 			recognizer.Reset(asrStream)
 		}
+		if offlineWorker != nil {
+			// Bump the generation so a decode still in flight for the
+			// abandoned turn is discarded by the worker and by
+			// pollOfflineASR instead of finalizing the next turn.
+			offlineWorker.Reset()
+		}
+		offlinePending = false
+		offlineForced = false
 		lastText = ""
 		asrGateActive = false
 		asrGateSilenceFrames = 0
@@ -1814,6 +2171,15 @@ func main() {
 		}
 	}
 
+	// enterWakeWord returns to wake-word state with a fresh spotter stream.
+	// Audio the spotter buffered before/during a turn (e.g. a "Mai" the
+	// follow-up VAD path consumed without a KWS detection) must not sit
+	// undecided in the stream and re-fire as a phantom wake afterwards.
+	enterWakeWord := func() {
+		spotter.Reset(kwsStream)
+		state = StateWakeWord
+	}
+
 	// finalizeTurn routes the accumulated utterance to the agent/legacy
 	// pipeline and resets all per-turn state.
 	//
@@ -1849,7 +2215,7 @@ func main() {
 
 		if finalText == "" {
 			resetASR()
-			state = StateWakeWord
+			enterWakeWord()
 			sessionText = ""
 			sessionSamples = nil
 			prosodySamples = nil
@@ -1863,7 +2229,7 @@ func main() {
 		if isLikelyRepetitiveTranscript(finalText) {
 			log.Printf("[ASR] Rejecting repetitive transcript: %q", finalText)
 			resetASR()
-			state = StateWakeWord
+			enterWakeWord()
 			sessionText = ""
 			sessionSamples = nil
 			prosodySamples = nil
@@ -1890,7 +2256,7 @@ func main() {
 		// the agent/legacy worker. Either consumer can start TTS immediately;
 		// clearing the turn state first keeps the finished command and its
 		// endpoint state from bleeding into the reply's playback window.
-		state = StateWakeWord
+		enterWakeWord()
 		sessionText = ""
 		sessionSamples = nil
 		prosodySamples = nil
@@ -1939,6 +2305,25 @@ func main() {
 		return snap.Text, false
 	}
 
+	// pollOfflineASR mirrors pollASR for the offline worker: it reports the
+	// pending job's decoded text once the worker has finished. current is
+	// false when the submitted generation has been superseded (resetASR
+	// abandoned the turn mid-decode), so the caller can drop its pending
+	// bookkeeping instead of waiting for a result that will be discarded.
+	pollOfflineASR := func() (text string, ready, current bool) {
+		if offlineWorker == nil || !offlinePending {
+			return "", false, false
+		}
+		if offlineWorker.Generation() != offlineGen {
+			return "", false, false
+		}
+		snap := offlineWorker.Snapshot()
+		if snap.Generation != offlineGen || !snap.Ready {
+			return "", false, true
+		}
+		return snap.Text, true, true
+	}
+
 	// Audio callback
 	// runListening: the VAD + ASR + segment-end detection pipeline.
 	// Shared by local mic (in listening state) and browser mic.
@@ -1963,12 +2348,14 @@ func main() {
 		if len(prosodySamples) > prosodyMaxSamples {
 			prosodySamples = prosodySamples[len(prosodySamples)-prosodyMaxSamples:]
 		}
-		vadBuffer.Push(samples)
-		for vadBuffer.Size() >= cfg.VAD.WindowSize {
-			head := vadBuffer.Head()
-			chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
-			vadBuffer.Pop(cfg.VAD.WindowSize)
-			vadDetector.AcceptWaveform(chunk)
+		if !vadFedPost {
+			vadBuffer.Push(samples)
+			for vadBuffer.Size() >= cfg.VAD.WindowSize {
+				head := vadBuffer.Head()
+				chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
+				vadBuffer.Pop(cfg.VAD.WindowSize)
+				vadDetector.AcceptWaveform(chunk)
+			}
 		}
 
 		vadSpeech := !vadDetector.IsEmpty()
@@ -2017,49 +2404,96 @@ func main() {
 				finalizeTurn()
 				return
 			}
-		} else if offlineRecognizer != nil {
+		} else if offlineRecognizer != nil || kittenEngine != nil {
+			// Offline decode runs on offlineWorker; this goroutine only
+			// submits a copy of the buffered utterance and polls the
+			// result per frame, exactly as pollASR polls the streaming
+			// worker above. A multi-second decode therefore no longer
+			// stalls frame intake at the two sites that used to call
+			// decodeOffline inline.
+			if offlinePending {
+				text, ready, current := pollOfflineASR()
+				switch {
+				case !current:
+					// resetASR bumped the generation (barge-in / TTS
+					// start) while decoding: the job was abandoned.
+					// Fall through and accumulate this frame fresh.
+					offlinePending = false
+					offlineForced = false
+				case !ready:
+					// Still decoding: do not accumulate into the
+					// handed-off buffer (Submit copied it) and do
+					// not drain VAD segments below. Queued segments
+					// are discarded by finalizeTurn's resetVAD when
+					// the result lands.
+					return
+				default:
+					forced := offlineForced
+					offlinePending = false
+					offlineForced = false
+					// Consume exactly once: bump the generation and
+					// clear the snapshot so this result cannot be
+					// delivered again. finalizeTurn -> resetASR
+					// bumps it once more; generation is monotonic,
+					// so that is harmless.
+					offlineWorker.Reset()
+					if forced {
+						// Oversized-buffer force-finalize, preserved
+						// verbatim from the old synchronous site:
+						// route the raw text without finalizeTurn's
+						// cleanup, then clear the turn state.
+						if text != "" {
+							sessionText = text
+							log.Printf("[USER] %s", strings.TrimSpace(sessionText))
+							if agentBridge != nil {
+								go agentBridge.PublishTranscription(sessionText)
+							} else {
+								workerChan <- Task{Text: sessionText, IsReasoning: false}
+							}
+						}
+						sessionSamples = nil
+						sessionText = ""
+						enterWakeWord()
+					} else {
+						sessionText = text
+						if text != "" {
+							finalizeTurn()
+						} else {
+							// Mirror the old synchronous empty
+							// decode: no finalize, stay listening.
+							// Discard queued VAD segments the drain
+							// loop below would have popped (and
+							// re-decoded as empty) this frame.
+							resetVAD()
+						}
+					}
+					return
+				}
+			}
 			// Safety cap: force finalization if buffer grows too large
 			if len(sessionSamples) >= offlineASRMaxSamples {
 				log.Printf("[ASR] WARNING: Offline buffer exceeded %d samples (%.0fs). Forcing finalization.",
 					offlineASRMaxSamples, offlineASRMaxDuration.Seconds())
 				// Force a VAD end-of-segment to trigger processing
 				// by adding a synthetic silence chunk won't help — instead
-				// just process what we have
-				if offlineRecognizer != nil && len(sessionSamples) > 0 {
-					log.Printf("[ASR] Processing oversized segment with %s...\n", cfg.ASR.ActiveModel)
-					offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
-					// Set language for models that support it (qwen3, omnilingual)
-					var lang string
-					switch cfg.ASR.ActiveModel {
-					case "qwen3":
-						lang = cfg.ASR.Qwen3.Language
-					case "omnilingual":
-						lang = cfg.ASR.Omnilingual.Language
-					}
-					if lang != "" && lang != "auto" {
-						offlineStream.SetOption("language", lang)
-					}
-					offlineStream.AcceptWaveform(16000, sessionSamples)
-					offlineRecognizer.Decode(offlineStream)
-					result := offlineStream.GetResult()
-					if result != nil && result.Text != "" {
-						sessionText = result.Text
-						log.Printf("[USER] %s", strings.TrimSpace(sessionText))
-						if agentBridge != nil {
-							go agentBridge.PublishTranscription(sessionText)
-						} else {
-							workerChan <- Task{Text: sessionText, IsReasoning: false}
-						}
-					}
-					sherpa.DeleteOfflineStream(offlineStream)
+				// just process what we have, on the worker. State is
+				// cleared when the result lands (forced-consume above);
+				// it stays Listening until then so this branch keeps
+				// polling per frame.
+				log.Printf("[ASR] Processing oversized segment with %s...\n", cfg.ASR.ActiveModel)
+				if len(sessionSamples) > 0 && offlineWorker != nil {
+					offlineGen = offlineWorker.Submit(sessionSamples)
+					offlinePending = true
+					offlineForced = true
+				} else {
+					sessionText = ""
+					enterWakeWord()
 				}
 				sessionSamples = nil
-				sessionText = ""
-				state = StateWakeWord
-			} else {
-				sessionSamples = append(sessionSamples, samples...)
-				fmt.Printf("\r[ASR] Listening... (buffered %d samples)", len(sessionSamples))
+				return
 			}
+			sessionSamples = append(sessionSamples, samples...)
+			fmt.Printf("\r[ASR] Listening... (buffered %d samples)", len(sessionSamples))
 		}
 
 		for !vadDetector.IsEmpty() {
@@ -2081,27 +2515,24 @@ func main() {
 				// Draining is still required — an unpopped segment keeps the
 				// follow-up gate armed against stale state.
 				continue
-			} else if offlineRecognizer != nil {
+			} else if offlineRecognizer != nil || kittenEngine != nil {
 				log.Printf("\n[ASR] Processing segment with %s...\n", cfg.ASR.ActiveModel)
-				offlineStream := sherpa.NewOfflineStream(offlineRecognizer)
-				// Set language for models that support it (qwen3, omnilingual)
-				var lang string
-				switch cfg.ASR.ActiveModel {
-				case "qwen3":
-					lang = cfg.ASR.Qwen3.Language
-				case "omnilingual":
-					lang = cfg.ASR.Omnilingual.Language
+				if offlineWorker != nil {
+					// Hand the buffered utterance to the decoder worker
+					// and finish this frame. The result is consumed by
+					// the poll at the top of the offline branch on a
+					// later frame, which is where finalizeTurn now runs
+					// for this path. Remaining queued segments stay
+					// queued until then and are discarded by
+					// finalizeTurn's resetVAD.
+					offlineGen = offlineWorker.Submit(sessionSamples)
+					offlinePending = true
+					offlineForced = false
+					sessionSamples = nil
+					log.Println("\n[VAD] End of segment detected.")
+					return
 				}
-				if lang != "" && lang != "auto" {
-					offlineStream.SetOption("language", lang)
-				}
-				offlineStream.AcceptWaveform(16000, sessionSamples)
-				offlineRecognizer.Decode(offlineStream)
-				result := offlineStream.GetResult()
-				if result != nil {
-					sessionText = result.Text
-				}
-				sherpa.DeleteOfflineStream(offlineStream)
+				sessionText = ""
 				sessionSamples = nil
 			}
 
@@ -2130,23 +2561,71 @@ func main() {
 	var levelPeak float64
 
 	// TTS is a hard ASR gate. No frame captured while ttsPlaying is set is
-	// queued for ASR, including a frame that triggers barge-in. The trigger is
-	// an energy/echo/denoiser decision and can be wrong; the only way to keep
-	// Mai's own voice out of STT with certainty is to require playback to stop
-	// and the device tail to drain before opening the decoder again.
+	// queued for ASR as it arrives — with one exception: frames that pass
+	// every barge-in gate are retained in bargeCand and seed the next turn
+	// only if the candidate confirms after the full sustain window. The
+	// trigger is an energy/echo/denoiser decision and can be wrong, so
+	// nothing unverified reaches the decoder; but dropping confirmed
+	// interruption audio wholesale used to lose its first syllables.
 	var wasTTSPlaying bool
 	var bargeInFlushed bool
+	// bargeCand buffers AEC-clean residual frames while a barge-in
+	// candidate is active during playback (see bargeCandidateBuffer).
+	// Only frames that passed every gate — warm, loud, not-echo, voiced —
+	// are appended, and the buffer is discarded if the candidate dies.
+	// On confirm it seeds the next listening turn, so the first syllables
+	// of the interruption survive instead of being dropped with the
+	// playback gate.
+	bargeCand := newBargeCandidateBuffer(bargeCandidateMaxSamples)
+	// bargeFloorRMS is the EMA of mic RMS learnt from non-playback frames
+	// (see handleAudioFrame). Barge-in requires the residual to clear both
+	// the configured threshold and 3x this floor, so a noisy room raises the
+	// bar instead of false-triggering. 0 until first learnt.
+	var bargeFloorRMS float64
+	var bargeFloorInit bool
+
+	// feedVad pushes one echo-cancelled frame through the VAD and reports
+	// whether the detector now holds a speech segment. Used as the denoiser's
+	// second opinion in the post-TTS gate; the barge-in block keeps its own
+	// inline drain loop.
+	feedVad := func(clean []float32) bool {
+		vadBuffer.Push(clean)
+		for vadBuffer.Size() >= cfg.VAD.WindowSize {
+			head := vadBuffer.Head()
+			chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
+			vadBuffer.Pop(cfg.VAD.WindowSize)
+			vadDetector.AcceptWaveform(chunk)
+		}
+		return !vadDetector.IsEmpty()
+	}
 
 	// beginBargeInTurn clears the abandoned ASR generation and arms the next
-	// listening turn. It deliberately submits no audio: the first words of an
-	// interruption are lost, but no unverified TTS frame can enter ASR.
-	beginBargeInTurn := func() {
+	// listening turn, seeding it with seed: the candidate buffer's gated
+	// residual frames. No unverified TTS frame can enter ASR — every sample
+	// in seed passed the warm/loud/echo/voiced gates and held for the full
+	// sustain window before this runs. streaming.Submit copies each chunk,
+	// so slicing seed here is safe even though the caller drops its
+	// reference right after; the offline path copies into sessionSamples.
+	beginBargeInTurn := func(seed []float32) {
 		resetASR()
 		state = StateListening
 		streaming.SetEndpointEnabled(true)
 		sessionText = ""
 		lastVoiceAt = time.Now()
 		turnStartedAt = time.Time{}
+		if len(seed) > 0 {
+			if streaming != nil {
+				for i := 0; i < len(seed); i += 400 {
+					end := i + 400
+					if end > len(seed) {
+						end = len(seed)
+					}
+					streaming.Submit(seed[i:end])
+				}
+			} else {
+				sessionSamples = append([]float32(nil), seed...)
+			}
+		}
 	}
 
 	// handleAudioFrame processes one audio frame.
@@ -2165,14 +2644,14 @@ func main() {
 				log.Printf("[AUDIO] Panic recovered while processing an audio frame: %v", r)
 			}
 		}()
-		// sherpaMu still matters, but no longer for ordering against the other
-		// audio sources — the pipeline already serialises those. It guards the
-		// sherpa C calls against the *other* goroutines that use them: the
-		// denoiseGate worker drives the speech enhancer's sherpa handles
-		// concurrently, and the offline ASR path in runListening creates and
-		// deletes streams from here.
+		// sherpaMu serialises this goroutine's own sherpa C calls (KWS, VAD)
+		// per frame. The denoiseGate, streaming ASR and offline ASR workers
+		// each own separate sherpa handles on their own goroutines and do not
+		// take this lock — taking it across a decode would block every frame
+		// here and defeat those workers.
 		sherpaMu.Lock()
 		defer sherpaMu.Unlock()
+		vadFedPost = false // per-frame: post-TTS gate may set this below
 		reportFrame(len(samples))
 		if startupTTSActive.Load() {
 			// "System ready" shortened the startup window enough to overlap
@@ -2212,6 +2691,18 @@ func main() {
 			}
 		}
 
+		// Learn the room noise floor for the adaptive barge-in threshold.
+		// Only non-playback, non-post-TTS frames count, so Mai's own voice
+		// never raises it; the EMA also decays toward rms when rms < floor.
+		if !playing && !postTTS && rms > 0 {
+			if !bargeFloorInit {
+				bargeFloorRMS = rms
+				bargeFloorInit = true
+			} else {
+				bargeFloorRMS += 0.02 * (rms - bargeFloorRMS)
+			}
+		}
+
 		// Playback is a hard ASR gate. Every frame while ttsPlaying is set is
 		// handled by the echo/barge-in block below and never reaches ASR by
 		// default. Do not flush a residual ring when playback ends: whatever
@@ -2224,6 +2715,16 @@ func main() {
 		} else if !playing && wasTTSPlaying {
 			wasTTSPlaying = false
 			bargeInFlushed = false
+			// Playback has drained. A confirmed barge-in kept adaptation
+			// frozen through the drain (see the confirm site below); now
+			// unfreeze so the canceller relearns normally. Also discard
+			// any unconfirmed candidate audio: playback ending without a
+			// confirm killed that candidate, and its samples must not
+			// seed a later, unrelated barge-in.
+			if echoCanceller != nil {
+				echoCanceller.SetAdaptationFrozen(false)
+			}
+			bargeCand.Clear()
 			resetVAD()
 			if state == StateListening {
 				streaming.SetEndpointEnabled(true)
@@ -2277,11 +2778,13 @@ func main() {
 				vadSpeech := !vadDetector.IsEmpty()
 
 				warm := time.Since(time.Unix(0, ttsStartedNano.Load())) > bargeInWarmup
-				loud := crms > cfg.Audio.BargeInThreshold*bargeInMargin
+				loud := crms > bargeLoudThreshold(cfg.Audio.BargeInThreshold*bargeInMargin, bargeFloorRMS)
 				// The coherence scan costs ~1.6M multiply-adds, so it only runs
-				// once the cheap energy gate has already fired.
+				// once the cheap energy gate has already fired. It also runs
+				// during warmup now: bargeArmed uses it to let clearly-not-echo
+				// speech interrupt from the first frames of a reply.
 				var coherence float64
-				if warm && loud {
+				if loud {
 					coherence = echoCanceller.EchoCoherence(clean)
 				}
 				// Energy alone must not cut Mai off: her own voice is loud in the
@@ -2299,28 +2802,56 @@ func main() {
 				voiced := (denoiser.HaveVerdict() && denoiser.Speech()) || vadSpeech
 				// No frame is queued for ASR here, not even one that looks
 				// voiced: the burst is only a candidate until the sustain gate
-				// confirms it below. This is the e7ec0fb guarantee that kept
-				// Mai's own TTS out of STT.
+				// confirms it below. Passing frames are buffered in bargeCand
+				// and seeded into the next turn only on confirm; a candidate
+				// that dies discards them. That keeps the e7ec0fb guarantee
+				// (Mai's own TTS out of STT) without losing the interruption's
+				// first syllables.
 				if !cfg.Audio.BargeInEnabled {
 					return
 				}
 				switch {
-				case !warm || !loud:
+				case !loud || !bargeArmed(warm, coherence, bargeInEchoMax):
+					// Candidate died (or never started): discard any buffered
+					// candidate audio and unfreeze adaptation. The same two
+					// lines appear in every reset branch below.
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 				case !notEcho:
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 					if rateLimit(&bargeLogNano, 4*time.Second) {
 						log.Printf("[BARGE-IN] Echo suppressed (residual RMS=%.4f, %.0f%% reference correlation).", crms, coherence*100)
 					}
 				case !voiced:
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 					if rateLimit(&bargeLogNano, 4*time.Second) {
 						log.Printf("[BARGE-IN] Stationary noise ignored in residual (RMS=%.4f).", crms)
 					}
 				default:
+					// Buffer before the sustain check so the confirming
+					// frame is part of the seed, not dropped with it.
+					bargeCand.Append(clean)
 					start := bargeStartNano.Load()
 					if start == 0 {
 						bargeStartNano.Store(time.Now().UnixNano())
+						// Freeze adaptation for the candidate's lifetime:
+						// near-end speech must not be learned as echo.
+						// Unfrozen when the candidate dies (reset branches
+						// above) or, on confirm, after playback drains.
+						if echoCanceller != nil {
+							echoCanceller.SetAdaptationFrozen(true)
+						}
 					} else if held := time.Since(time.Unix(0, start)); held >= bargeInSustain {
 						// The manager does not own the duplex state yet — this
 						// branch only runs while ttsPlaying is set, so reporting
@@ -2348,12 +2879,20 @@ func main() {
 						if interruptCurrent != nil {
 							interruptCurrent()
 						}
-						echoCanceller.Reset()
+						// No Reset() here: adaptation stays frozen through
+						// the playback drain so the tail of the interruption
+						// is not learned as echo. The playback-end toggle
+						// above unfreezes once playback has drained.
 						sessionSamples = nil
-						// Stop the reply, but do not hand this frame to ASR.
-						// The barge gate can false-positive on Mai's echo;
-						// capture resumes only after playback has drained.
-						beginBargeInTurn()
+						// Stop the reply and seed the new turn with the
+						// buffered candidate audio (Take clears the buffer,
+						// so it cannot be seeded twice). The seed is
+						// AEC-clean residual that passed every gate and held
+						// for the full sustain window, so handing it to ASR
+						// does not reopen the TTS leak the gate prevents;
+						// later frames still wait for the drain
+						// (bargeInFlushed below).
+						beginBargeInTurn(bargeCand.Take())
 						bargeInFlushed = true
 						return
 					}
@@ -2382,6 +2921,12 @@ func main() {
 				if denoiser != nil {
 					denoiser.Feed(clean, true)
 				}
+				// VAD second opinion on the residual, mirroring the barge-in
+				// block: the denoiser can misjudge a quiet syllable, so its
+				// non-speech verdict below only drops the frame if the VAD
+				// also has no speech segment.
+				vadSpeechPost := feedVad(clean)
+				vadFedPost = true
 				// Restore the e7ec0fb post-TTS gate: the residual itself must
 				// clear the speech threshold. Letting a loud raw mic override
 				// a quiet residual is exactly how TTS reverb slipped through.
@@ -2394,8 +2939,9 @@ func main() {
 				}
 				// Above the threshold, but a stationary drone clears the
 				// threshold while carrying no words — so the enhancer must also
-				// agree that this is speech before it reaches ASR.
-				if denoiser.HaveVerdict() && !denoiser.Speech() {
+				// agree that this is speech before it reaches ASR, unless the
+				// VAD (second opinion) has a speech segment in the residual.
+				if denoiser.HaveVerdict() && !denoiser.Speech() && !vadSpeechPost {
 					return
 				}
 				// Residual above threshold — genuine speech, fall through.
@@ -2431,13 +2977,17 @@ func main() {
 			inFollowUpWindow := time.Since(lastResponseTime) < 15*time.Second
 			lastResponseMu.Unlock()
 			if inFollowUpWindow {
-				vadBuffer.Push(samples)
 				var lastChunk []float32
-				for vadBuffer.Size() >= cfg.VAD.WindowSize {
-					head := vadBuffer.Head()
-					lastChunk = vadBuffer.Get(head, cfg.VAD.WindowSize)
-					vadBuffer.Pop(cfg.VAD.WindowSize)
-					vadDetector.AcceptWaveform(lastChunk)
+				if vadFedPost {
+					lastChunk = samples
+				} else {
+					vadBuffer.Push(samples)
+					for vadBuffer.Size() >= cfg.VAD.WindowSize {
+						head := vadBuffer.Head()
+						lastChunk = vadBuffer.Get(head, cfg.VAD.WindowSize)
+						vadBuffer.Pop(cfg.VAD.WindowSize)
+						vadDetector.AcceptWaveform(lastChunk)
+					}
 				}
 
 				if !vadDetector.IsEmpty() {
@@ -2498,9 +3048,13 @@ func main() {
 			// Rate-limited because this runs on the pipeline goroutine: an
 			// unbuffered write per frame competes with the serial drain and shows
 			// up as dropped frames.
-			for spotter.IsReady(kwsStream) {
+			// Bounded per frame: after any pipeline stall the spotter backlog
+			// would otherwise decode in one burst on this goroutine (and the
+			// old per-decode fmt.Print("*") wrote to stdout inside the same
+			// loop — unbuffered writes here compete with the serial drain).
+			// Remaining backlog drains over the next frames; sherpa buffers it.
+			for decodes := 0; decodes < 8 && spotter.IsReady(kwsStream); decodes++ {
 				spotter.Decode(kwsStream)
-				fmt.Print("*")
 				result := spotter.GetResult(kwsStream)
 				if result.Keyword == "" {
 					continue
@@ -2711,6 +3265,22 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 	return result.Response, nil
 }
 
+// langInList reports whether a recognizer language tag ("en", "en-US",
+// "ml", ...) matches any entry in list (entries compared case-insensitively
+// on the primary subtag).
+func langInList(lang string, list []string) bool {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if i := strings.IndexAny(lang, "-_"); i > 0 {
+		lang = lang[:i]
+	}
+	for _, l := range list {
+		if lang == strings.ToLower(strings.TrimSpace(l)) && lang != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // join concatenates directory and filename with forward slash.
 func join(dir, file string) string {
 	if dir == "" {
@@ -2792,6 +3362,26 @@ func publishPhase(bus interfaces.EventBus, phase string) {
 		Payload: map[string]interface{}{
 			"phase":   phase,
 			"turn_id": observability.CurrentTurnID(),
+		},
+	})
+}
+
+// publishCompanionAction asks both avatar clients to play a physical
+// gesture (jump, wave, dance, ...). It follows the same bus pattern as
+// publishPhase/publishProsody: the native bridge forwards companion.action
+// to the overlay, and the server bridge forwards it to the browser, whose
+// ws-client already handles it generically (character.performAction).
+// Duration matches the orchestrator's existing companion.action producer.
+func publishCompanionAction(bus interfaces.EventBus, action string) {
+	if bus == nil || action == "" {
+		return
+	}
+	bus.Publish(interfaces.Event{
+		Type:   "companion.action",
+		Source: "main",
+		Payload: map[string]interface{}{
+			"action":   action,
+			"duration": 4.0,
 		},
 	})
 }

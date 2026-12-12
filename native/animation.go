@@ -213,6 +213,10 @@ const fadeSeconds = 0.25
 // palette rebuild.
 func (r *renderer) poseCharacter(dt float32) {
 	d := r.charData
+	// Queued physical actions (companion.action, emotion reflexes, autopilot
+	// ambient gestures) launch/queue before posing so this frame's action
+	// envelope is already advancing.
+	r.drainActionRequests(dt)
 	// Locomotion: the physics state selects the clip, crossfaded so a walk
 	// does not pop into idle.
 	if r.body != nil && r.charData != nil {
@@ -243,21 +247,55 @@ func (r *renderer) poseCharacter(dt float32) {
 	} else if r.idle.clip != nil {
 		r.idle.clip.apply(r.idle.time, d)
 	}
-	for i := 0; i < len(r.actions); {
-		a := &r.actions[i]
-		if a.advance(dt) {
-			r.actions = append(r.actions[:i], r.actions[i+1:]...)
-			continue
-		}
-		a.clip.applyOver(a.time, d, false)
-		posed = true
-		i++
-	}
 	if !posed {
+		// No base clip posed into d.Local yet: start from rest so the
+		// action layer blends over the rest pose, not a stale frame.
 		for i := range d.Local {
 			d.Local[i] = d.Nodes[i].Rest
 		}
+		posed = true
 	}
+	// Physical actions layer over the base clip with a fadeSeconds blend
+	// in/out (actions.go). Locomotion clips own the base while walking, so
+	// queued actions wait; jump-family actions may overlap a walk.
+	r.act.update(dt, r.body != nil && isLocomotionState(r.body.AnimationState()))
+	r.act.applyClip(d)
+	// Procedural idle layer: breathing, weight shift, arm life and the
+	// occasional posture/head event, multiplied onto the clip pose just
+	// sampled above (idle.go). It runs before the companion overlays so
+	// gaze/emotion head offsets still compose on top, and its amplitude is
+	// damped while the walk clip owns the body.
+	if r.idleProc == nil {
+		r.idleProc = newProceduralIdle(idleProceduralFallback)
+	}
+	stillness := float32(1)
+	thinking := false
+	if r.body != nil {
+		switch r.body.AnimationState() {
+		case "walk", "run":
+			stillness = idleWalkStillness
+		case "jump", "fall", "carried":
+			stillness = idleAirStillness
+		case "land":
+			stillness = 0.6
+		}
+	}
+	if r.companion != nil && r.companion.phase == "thinking" {
+		thinking = true
+	}
+	if r.autopilot != nil && r.autopilot.state == bRest {
+		// Resting on her own reads like thinking: occasional glances down.
+		thinking = true
+	}
+	if r.act.isAirborneFamily() {
+		// A jump/backflip owns the body for its arc: damp the idle sway
+		// the same way real airborne physics does.
+		stillness = min32(stillness, idleAirStillness)
+	}
+	r.idleProc.apply(dt, d, stillness, thinking)
+	// Procedural actions (spin/bow/backflip) multiply on top of the idle
+	// layer; full turns land upright by construction (actions.go).
+	r.act.applyProcedural(d, stillness)
 	if r.companion != nil {
 		// Emotions, lip sync and the status head beat are overlays on the
 		// skeletal pose, so they resolve after the clip and before the joint

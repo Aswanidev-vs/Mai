@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 // speakerRef is a thread-safe ring of the samples actually sent to the
@@ -219,6 +220,10 @@ type EchoCanceller struct {
 	w   []float32
 	mu  float32
 	eps float32
+
+	// frozen is accessed only through sync/atomic: 1 while adaptation is
+	// frozen, 0 otherwise. See SetAdaptationFrozen.
+	frozen int32
 }
 
 func NewEchoCanceller(L int) *EchoCanceller {
@@ -234,6 +239,20 @@ func NewEchoCanceller(L int) *EchoCanceller {
 	}
 }
 
+// SetAdaptationFrozen freezes or unfreezes NLMS adaptation. While frozen,
+// Process still computes and returns the residual but skips the weight-update
+// loop, so near-end speech (double-talk) can't be learned as echo.
+//
+// Safe to call concurrently with Process and Reset: the flag is atomic and
+// Process loads it once per call.
+func (e *EchoCanceller) SetAdaptationFrozen(frozen bool) {
+	var v int32
+	if frozen {
+		v = 1
+	}
+	atomic.StoreInt32(&e.frozen, v)
+}
+
 // Reset clears the adaptive filter weights so the canceller re-learns
 // the echo path from scratch. Call after barge-in or when the acoustic
 // environment changes significantly.
@@ -241,6 +260,7 @@ func NewEchoCanceller(L int) *EchoCanceller {
 // Safe to call while Process is running on the capture goroutine: the weights
 // are swapped out under the same lock Process's NLMS update takes.
 func (e *EchoCanceller) Reset() {
+	atomic.StoreInt32(&e.frozen, 0)
 	e.wmu.Lock()
 	defer e.wmu.Unlock()
 	clear(e.w)
@@ -268,6 +288,7 @@ func (e *EchoCanceller) Process(frame []float32) []float32 {
 	// Held for the whole frame: the estimate and the update both read the same
 	// weights, and a Reset landing between them would teach the filter from a
 	// mixture of two different models.
+	frozen := atomic.LoadInt32(&e.frozen) != 0
 	e.wmu.Lock()
 	defer e.wmu.Unlock()
 
@@ -301,7 +322,7 @@ func (e *EchoCanceller) Process(frame []float32) []float32 {
 		}
 		res := frame[i] - y
 		out[i] = res
-		if norm > e.eps {
+		if !frozen && norm > e.eps {
 			step := e.mu / norm
 			for k := 0; k < L; k++ {
 				e.w[k] += step * res * refWin[i+k]

@@ -12,9 +12,13 @@ class AudioPlayer {
         this._draining = false;
         this._generation = 0;
 
-        // Playback clock for viseme-accurate lip sync
+        // Playback clock for viseme-accurate lip sync. The schedule total is
+        // the sum of scheduled chunk durations (samples/sampleRate), tracked
+        // against AudioContext.currentTime at each chunk's startTime — never
+        // wall-clock arrival. `_knownDuration` is that sum for the utterance.
         this._utteranceStartCtx = null;
         this._knownDuration = 0;
+        this._scheduledSamples = 0;
 
         // Sentence segments on the AudioContext timeline. PCM is scheduled far
         // ahead of playback, so each scheduled sentence keeps its own viseme
@@ -126,6 +130,7 @@ class AudioPlayer {
             // matches only what this utterance will play (it used to grow
             // forever across turns, desyncing lip sync after the first reply).
             this._knownDuration = 0;
+            this._scheduledSamples = 0;
             if (this.onSpeakingStart) this.onSpeakingStart();
         }
 
@@ -193,9 +198,17 @@ class AudioPlayer {
                     return;
                 }
                 const float32Array = new Float32Array(int16Array.length);
+                let sumSquares = 0;
                 for (let i = 0; i < int16Array.length; i++) {
-                    float32Array[i] = int16Array[i] / 32768.0;
+                    const v = int16Array[i] / 32768.0;
+                    float32Array[i] = v;
+                    sumSquares += v * v;
                 }
+                // Per-chunk RMS envelope level, computed once from the PCM we
+                // already received and stored on the window. getLevel() reads
+                // the exact samples under the playhead; this whole-chunk
+                // level is the coarse envelope for the chunk as scheduled.
+                const chunkRms = Math.min(1, Math.sqrt(sumSquares / int16Array.length));
 
                 const sr = sampleRate || 24000;
                 const audioBuffer = this.audioContext.createBuffer(1, float32Array.length, sr);
@@ -229,10 +242,14 @@ class AudioPlayer {
                 // change marks a new sentence even when it was scheduled while
                 // the previous one was still playing.
                 this._noteScheduledChunk(startTime, chunkDuration, durationSeconds, muted);
-                // Prefer the backend's full-sentence duration over a running
-                // sum so the first chunk already maps the full text schedule to
-                // the full audio timeline.
-                this._knownDuration = durationSeconds > 0 ? durationSeconds : this._knownDuration + chunkDuration;
+                // The schedule total equals the sum of chunk durations actually
+                // scheduled (samples/sampleRate). The backend's per-sentence
+                // duration_seconds is only a segmentation hint now: in the
+                // streaming path it is a growing cumulative value, and using
+                // the latest reported value as the total made the phase drift
+                // ahead of the audible PCM.
+                this._scheduledSamples += float32Array.length;
+                this._knownDuration += chunkDuration;
                 if (this.onChunkScheduled) this.onChunkScheduled(this._knownDuration);
 
                 if (muted) {
@@ -256,6 +273,7 @@ class AudioPlayer {
                     startTime,
                     sampleRate: sr,
                     endTime: startTime + chunkDuration,
+                    rms: chunkRms,
                 };
                 this._pcmWindows.push(pcmWindow);
 
@@ -349,6 +367,7 @@ class AudioPlayer {
         this._draining = false;
         this._utteranceStartCtx = null;
         this._knownDuration = 0;
+        this._scheduledSamples = 0;
         this._nextStartTime = 0;
         if (this.onSpeakingEnd) this.onSpeakingEnd();
     }
@@ -377,24 +396,44 @@ class AudioPlayer {
         this._visemeSchedules = this._visemeSchedules.filter((e) => e.segment === null);
     }
 
-    // Sentence boundaries come from the backend's per-sentence duration: every
-    // chunk of a sentence repeats the same value, and the next sentence has a
-    // different one. A queued schedule is a second signal, so two sentences
-    // with an identical duration still split correctly.
+    // Sentence boundaries from the backend's duration_seconds, in both forms
+    // the server sends it: pre-rendered sentences repeat one constant total
+    // on every chunk, streamed sentences report a growing cumulative total
+    // (previous value + previous chunk). Treating the cumulative form as a
+    // new sentence per chunk used to orphan every viseme schedule after the
+    // first chunk. A queued schedule is a third signal, so two sentences
+    // with an identical duration still split correctly. The segment's own
+    // `duration` (the viseme phase denominator) is always the summed PCM
+    // duration on the AudioContext timeline, so phase cannot drift from the
+    // audible samples even when the reported durations disagree with them.
     _noteScheduledChunk(startTime, chunkDuration, durationSeconds, muted) {
         const duration = durationSeconds > 0 ? durationSeconds : 0;
         const last = this._segments[this._segments.length - 1];
         const pendingSchedule = this._visemeSchedules.length > 0;
-        const durationChanged = !!(last && duration > 0 && last.duration > 0
-            && Math.abs(last.duration - duration) > 0.05);
+        const cumulativeContinuation = !!(last && duration > 0 && last.reportedDuration > 0
+            && last.lastChunkDuration > 0
+            && Math.abs(duration - (last.reportedDuration + last.lastChunkDuration)) <= 0.05);
+        const durationChanged = !!(last && duration > 0 && last.reportedDuration > 0
+            && !cumulativeContinuation
+            && Math.abs(last.reportedDuration - duration) > 0.05);
+        // Constant-form sentence whose PCM sum has reached its reported total.
+        // A cumulative continuation also satisfies this trivially (its report
+        // IS the sum so far), so it must never split.
+        const reportedComplete = !!(last && last.reportedDuration > 0 && !last.cumulative
+            && !cumulativeContinuation
+            && (last.endTime - last.startTime) >= last.reportedDuration - 0.05);
         const startsNew = !last
             || durationChanged
+            || reportedComplete
             || (pendingSchedule && !!last.schedule && startTime >= last.endTime - 0.05);
         if (startsNew) {
             const seg = {
                 startTime,
                 endTime: startTime + chunkDuration,
-                duration: duration || chunkDuration,
+                duration: chunkDuration,
+                reportedDuration: duration,
+                cumulative: false,
+                lastChunkDuration: chunkDuration,
                 muted: !!muted,
                 schedule: null,
             };
@@ -404,7 +443,10 @@ class AudioPlayer {
             return;
         }
         last.endTime = startTime + chunkDuration;
-        if (duration > 0) last.duration = duration;
+        last.duration = last.endTime - last.startTime;
+        if (cumulativeContinuation) last.cumulative = true;
+        if (duration > 0) last.reportedDuration = duration;
+        last.lastChunkDuration = chunkDuration;
     }
 
     _segmentAt(t) {
@@ -437,10 +479,13 @@ class AudioPlayer {
         const at = this._audibleTime();
         const seg = this._segmentAt(at);
         if (!seg || !seg.schedule || !(seg.duration > 0)) return null;
+        const elapsedSeconds = Math.max(0, at - seg.startTime);
         return {
             segments: seg.schedule,
-            phase: Math.max(0, Math.min(1, (at - seg.startTime) / seg.duration)),
+            phase: Math.max(0, Math.min(1, elapsedSeconds / seg.duration)),
             duration: seg.duration,
+            elapsedSeconds,
+            audioTime: at,
         };
     }
 

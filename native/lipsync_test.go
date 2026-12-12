@@ -135,16 +135,196 @@ func TestLipSyncerUsesEnvelopeEnergy(t *testing.T) {
 	// A quiet sentence must open the mouth less than a loud one at the same
 	// viseme.
 	text := "aaa"
+	// 25 windows span exactly the stated 1 s (see envelopeSeconds), so the
+	// fixture is the aligned case start() contracts for.
+	mk := func(v float32) []float32 {
+		w := make([]float32, 25)
+		for i := range w {
+			w[i] = v
+		}
+		return w
+	}
 	var quiet lipSyncer
 	var loud lipSyncer
-	quiet.start(text, 1, []float32{0, 0, 0, 0})
-	loud.start(text, 1, []float32{1, 1, 1, 1})
+	quiet.start(text, 1, mk(0))
+	loud.start(text, 1, mk(1))
 	quiet.update(0.5)
 	loud.update(0.5)
 	_, qOpen := quiet.update(0.01)
 	_, lOpen := loud.update(0.01)
 	if lOpen <= qOpen {
 		t.Fatalf("loud open %v <= quiet open %v", lOpen, qOpen)
+	}
+}
+
+func flatWindows(n int, v float32) []float32 {
+	w := make([]float32, n)
+	for i := range w {
+		w[i] = v
+	}
+	return w
+}
+
+func TestEnvelopeDurationMatchesWindowCount(t *testing.T) {
+	// 310 samples at 1 kHz with a reported 0.31 s: 7 full 40-sample
+	// windows plus a flushed 30-sample partial = 8 slots. The envelope's
+	// duration must be the slot count (0.32), not the reported 0.31, so
+	// schedule phase and window index cannot disagree.
+	var b envelopeBuilder
+	b.reset(1000, 0.31)
+	b.add(sinePCM(310, 0.5), 1000, 0.31)
+	env := b.envelope()
+	if len(env.Windows) != 8 {
+		t.Fatalf("windows = %d, want 8", len(env.Windows))
+	}
+	if env.Duration != envelopeSeconds(env.Windows) || env.Duration != 0.32 {
+		t.Fatalf("duration = %v, want the window-count 0.32", env.Duration)
+	}
+	// Builder fully reset: a second envelope cannot inherit the first.
+	b.reset(1000, 0.08)
+	b.add(make([]byte, 80*2), 1000, 0.08)
+	env2 := b.envelope()
+	if len(env2.Windows) != 2 || env2.Duration != 0.08 {
+		t.Fatalf("second envelope = %d windows / %v s", len(env2.Windows), env2.Duration)
+	}
+}
+
+func TestLipSyncerStartAlignsDurationToEnvelope(t *testing.T) {
+	var l lipSyncer
+	// Caller duration (5 s) disagrees with the 25-window envelope (1 s):
+	// the envelope wins, so the schedule ends with the audio.
+	l.start("Hello there, this is a sentence.", 5, flatWindows(25, 0.8))
+	if l.duration != 1.0 {
+		t.Fatalf("duration = %v, want envelope-aligned 1.0", l.duration)
+	}
+	// Near the end the mouth still follows the last windows (not closed
+	// early by the bogus 5 s), and past 1 s it stops closed.
+	for i := 0; i < 70; i++ {
+		l.update(1.0 / 60.0)
+	}
+	if l.active {
+		t.Fatal("syncer still active past the envelope duration")
+	}
+	if v, o := l.update(1.0 / 60.0); v != "" || o != 0 {
+		t.Fatalf("after end = %q/%v, want closed", v, o)
+	}
+}
+
+func TestLipSyncerSilenceClosesEvenAA(t *testing.T) {
+	// Openness is envelope-driven with no floor: a silent envelope under
+	// an 'aa' schedule must keep the mouth closed.
+	var l lipSyncer
+	l.start("aaa", 1, flatWindows(25, 0))
+	for i := 0; i < 30; i++ {
+		if v, o := l.update(1.0 / 60.0); v != "" || o != 0 {
+			t.Fatalf("frame %d silent = %q/%v, want closed", i, v, o)
+		}
+	}
+}
+
+func TestLipSyncerAttackReleaseFollower(t *testing.T) {
+	if lipAttackSeconds < 0.02 || lipAttackSeconds > 0.045 {
+		t.Fatalf("attack tau = %v, want ~30 ms", lipAttackSeconds)
+	}
+	if lipReleaseSeconds < 0.09 || lipReleaseSeconds > 0.16 {
+		t.Fatalf("release tau = %v, want ~120 ms", lipReleaseSeconds)
+	}
+	// Attack: from silence, one 30 ms step toward loud reaches 1-exp(-1).
+	var l lipSyncer
+	l.start("aaa", 1, flatWindows(25, 1))
+	l.energy = 0
+	l.update(0.03)
+	if l.energy < 0.55 || l.energy > 0.72 {
+		t.Fatalf("energy after 30 ms attack = %v, want ~0.63", l.energy)
+	}
+	// Release: from loud, one 120 ms step toward silence falls to exp(-1),
+	// much slower than the attack rose.
+	l.windows = flatWindows(25, 0)
+	l.energy = 1
+	l.update(0.12)
+	if l.energy < 0.28 || l.energy > 0.47 {
+		t.Fatalf("energy after 120 ms release = %v, want ~0.37", l.energy)
+	}
+}
+
+func TestAppendLivePreservesPlayFraction(t *testing.T) {
+	var l lipSyncer
+	l.start("Hello there", 0, nil) // text estimate
+	est := l.duration
+	for i := 0; i < 24; i++ {
+		l.update(1.0 / 60.0) // ~0.4 s under the estimate
+	}
+	if l.elapsed <= 0 {
+		t.Fatal("no elapsed before live chunk")
+	}
+	frac := l.elapsed / est
+	if !l.appendLive(2.0, flatWindows(5, 0.9)) {
+		t.Fatal("live chunk rejected while awaiting energy")
+	}
+	if l.duration != 2.0 {
+		t.Fatalf("duration = %v, want measured 2.0", l.duration)
+	}
+	if got := l.elapsed / l.duration; math.Abs(float64(got-frac)) > 0.02 {
+		t.Fatalf("phase jumped on duration correction: %v -> %v", frac, got)
+	}
+	// Completing the envelope (50 windows = 2 s) aligns the total.
+	l.appendLive(2.0, flatWindows(45, 0.9))
+	if len(l.windows) != 50 || l.duration != 2.0 {
+		t.Fatalf("completed live envelope = %d windows / %v s, want 50 / 2.0", len(l.windows), l.duration)
+	}
+}
+
+func TestLiveStarvationStallsAtConsumedAudio(t *testing.T) {
+	// Only 5 windows (0.2 s) of a 1 s sentence have arrived. A large frame
+	// dt must not race the schedule to 0.5 s on wall-clock time, and the
+	// missing slot must target silence instead of holding window 4 open.
+	var l lipSyncer
+	l.start("Hello there, general", 1, nil)
+	l.appendLive(1.0, flatWindows(5, 1))
+	l.update(0.5)
+	if l.elapsed > 0.2+1e-6 {
+		t.Fatalf("elapsed = %v, want stalled at consumed 0.2", l.elapsed)
+	}
+	if l.energy > 0.45 {
+		t.Fatalf("energy = %v while starved, want released toward silence", l.energy)
+	}
+}
+
+func TestPCMWindowsCarryAcrossChunks(t *testing.T) {
+	// 30-sample chunks at 1 kHz against 40-sample windows: the stateless
+	// converter dropped 30 samples per chunk; the carrying one must emit
+	// exactly one window per 40 samples of PCM across chunk boundaries.
+	var l lipSyncer
+	l.start("aaa", 1, nil)
+	if got := l.pcmWindows(sinePCM(30, 0.6), 1000); len(got) != 0 {
+		t.Fatalf("first partial chunk emitted %d windows, want 0", len(got))
+	}
+	if got := l.pcmWindows(sinePCM(30, 0.6), 1000); len(got) != 1 {
+		t.Fatalf("second chunk emitted %d windows, want 1 (60 samples in)", len(got))
+	}
+	if got := l.pcmWindows(sinePCM(20, 0.6), 1000); len(got) != 1 {
+		t.Fatalf("third chunk emitted %d windows, want 1 (80 samples in)", len(got))
+	}
+	// A sentence restart drops the carry: no window leaks across start().
+	l.start("aaa", 1, nil)
+	if l.pendingN != 0 {
+		t.Fatalf("pending carry survived start: %d samples", l.pendingN)
+	}
+}
+
+func TestLipSyncerStopResetsFully(t *testing.T) {
+	var l lipSyncer
+	l.start("Hello there", 1, flatWindows(25, 0.9))
+	l.update(0.2)
+	l.pcmWindows(sinePCM(64, 0.5), 1000) // leave a partial carry behind
+	l.stop()
+	if l.active || l.duration != 0 || l.elapsed != 0 || l.energy != 0 ||
+		len(l.windows) != 0 || len(l.segs) != 0 || l.pendingN != 0 ||
+		l.awaitingEnergy || l.liveEnergy {
+		t.Fatalf("state after stop = %+v", l)
+	}
+	if v, o := l.update(0.1); v != "" || o != 0 {
+		t.Fatalf("stopped syncer = %q/%v, want closed", v, o)
 	}
 }
 

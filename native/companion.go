@@ -10,31 +10,82 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // emotionSpec is one backend emotion's expression recipe, mirrored from the
 // browser overlay's EMOTION_MAP so the native companion and the web UI agree.
+// Beyond the morph weights it carries the head/gaze/spine offsets that sell
+// the emotion when the model has no preset for it: mai.vrm's presets are
+// ONLY happy, angry, sad, relaxed, surprised, aa/ih/ou/ee/oh,
+// blink/blinkLeft/blinkRight and neutral — there is no blush, think or
+// lookUp preset (the browser map references those names; they silently do
+// nothing there), so shy/thinking/skeptical are built here from the presets
+// that exist plus gaze aversion, head tilt and lean offsets.
 type emotionSpec struct {
 	weights map[string]float32
-	blend   float32
+	blend   float32 // crossfade seconds (rate = 1/blend)
+	hold    float32 // seconds before relaxing to neutral (0 = default 4)
+	pose    euler   // head offset added in apply (pitch + = down/fold)
+	gaze    euler   // gaze-target offset added in trackGaze (pitch + = down)
+	lean    float32 // spine+chest pitch (+ folds forward, - recoils back)
 }
 
 var emotionSpecs = map[string]emotionSpec{
-	"happy":      {map[string]float32{"happy": 0.7}, 0.4},
-	"sad":        {map[string]float32{"sad": 0.65}, 0.5},
-	"angry":      {map[string]float32{"angry": 0.65}, 0.3},
-	"surprised":  {map[string]float32{"surprised": 0.75, "aa": 0.12}, 0.15},
-	"neutral":    {map[string]float32{"neutral": 1.0}, 0.6},
-	"relaxed":    {map[string]float32{"relaxed": 0.6}, 0.5},
-	"calm":       {map[string]float32{"neutral": 1.0}, 0.7},
-	"stressed":   {map[string]float32{"angry": 0.5}, 0.35},
-	"excited":    {map[string]float32{"surprised": 0.6, "happy": 0.3, "aa": 0.12}, 0.2},
-	"frustrated": {map[string]float32{"angry": 0.55, "sad": 0.12}, 0.35},
-	"tease":      {map[string]float32{"happy": 0.38}, 0.3},
-	"shy":        {map[string]float32{"happy": 0.25}, 0.35},
-	"touched":    {map[string]float32{"happy": 0.45, "relaxed": 0.2}, 0.4},
-	"skeptical":  {map[string]float32{"surprised": 0.2}, 0.3},
-	"think":      {map[string]float32{"neutral": 0.85}, 0.5},
+	"happy":      {weights: map[string]float32{"happy": 0.7}, blend: 0.4, pose: euler{Pitch: 0.02, Roll: 0.03}},
+	"sad":        {weights: map[string]float32{"sad": 0.65}, blend: 0.5, pose: euler{Pitch: 0.12, Roll: 0.03}, gaze: euler{Pitch: 0.10}, lean: 0.04},
+	"angry":      {weights: map[string]float32{"angry": 0.65}, blend: 0.3, pose: euler{Pitch: 0.05, Yaw: 0.03}, gaze: euler{Pitch: -0.03}, lean: 0.04},
+	"surprised":  {weights: map[string]float32{"surprised": 0.75, "aa": 0.12}, blend: 0.15, hold: 2.5, pose: euler{Pitch: -0.05}},
+	"neutral":    {weights: map[string]float32{"neutral": 1.0}, blend: 0.6},
+	"relaxed":    {weights: map[string]float32{"relaxed": 0.6}, blend: 0.5, pose: euler{Pitch: 0.04}, gaze: euler{Pitch: 0.05}},
+	"calm":       {weights: map[string]float32{"neutral": 1.0}, blend: 0.7},
+	"stressed":   {weights: map[string]float32{"angry": 0.5}, blend: 0.35, pose: euler{Pitch: 0.08}, gaze: euler{Pitch: 0.10}, lean: 0.05},
+	"excited":    {weights: map[string]float32{"surprised": 0.6, "happy": 0.3, "aa": 0.12}, blend: 0.2, hold: 3, pose: euler{Pitch: -0.04, Roll: 0.04}, gaze: euler{Pitch: -0.05}},
+	"frustrated": {weights: map[string]float32{"angry": 0.55, "sad": 0.12}, blend: 0.35, pose: euler{Pitch: 0.12, Yaw: -0.06}, gaze: euler{Pitch: 0.06}, lean: 0.06},
+	"tease":      {weights: map[string]float32{"happy": 0.38}, blend: 0.3, pose: euler{Pitch: -0.03, Yaw: -0.06, Roll: 0.09}, gaze: euler{Yaw: 0.12}},
+	// Shy: the browser map's blush:0.5 targets a preset mai.vrm does not
+	// have, so shy is happy~0.3 plus a down/aside gaze aversion and a head
+	// tilt instead — no blush weight is emitted.
+	"shy":       {weights: map[string]float32{"happy": 0.3}, blend: 0.35, hold: 6, pose: euler{Pitch: 0.14, Yaw: -0.16, Roll: 0.10}, gaze: euler{Pitch: 0.20, Yaw: -0.26}, lean: 0.03},
+	"touched":   {weights: map[string]float32{"happy": 0.45, "relaxed": 0.2}, blend: 0.4, hold: 5, pose: euler{Pitch: 0.10, Roll: 0.06}, gaze: euler{Pitch: 0.08}, lean: 0.03},
+	"skeptical": {weights: map[string]float32{"surprised": 0.2}, blend: 0.3, pose: euler{Pitch: -0.03, Yaw: 0.08, Roll: -0.07}, gaze: euler{Pitch: -0.05, Yaw: -0.16}},
+	// Shock is a spike: fast in, big jaw drop, gone in ~1.4 s.
+	"shock": {weights: map[string]float32{"surprised": 0.9, "aa": 0.35}, blend: 0.12, hold: 1.4, pose: euler{Pitch: -0.06}, lean: -0.03},
+	// Flabbergasted holds the jaw drop with a visible recoil/lean-back.
+	"flabbergasted": {weights: map[string]float32{"surprised": 0.8, "aa": 0.5}, blend: 0.18, hold: 2.5, pose: euler{Pitch: -0.12, Yaw: 0.05}, gaze: euler{Pitch: -0.08}, lean: -0.07},
+	// Thinking looks UP (the browser's missing lookUp preset); the periodic
+	// down-aversion layered in trackGaze still fires on top of this.
+	"think":    {weights: map[string]float32{"neutral": 0.85}, blend: 0.5, pose: euler{Pitch: -0.10, Roll: 0.04}, gaze: euler{Pitch: -0.18, Yaw: 0.10}},
+	"thinking": {weights: map[string]float32{"neutral": 0.85}, blend: 0.5, pose: euler{Pitch: -0.10, Roll: 0.04}, gaze: euler{Pitch: -0.18, Yaw: 0.10}},
+}
+
+// defaultEmotionHold is how long an emotion stays before relaxing to neutral
+// when its spec does not say otherwise.
+const defaultEmotionHold = 4.0
+
+// emotionSpecFor resolves a backend emotion name (case-insensitive) to its
+// spec, falling back to neutral for unknown names.
+func emotionSpecFor(name string) emotionSpec {
+	if spec, ok := emotionSpecs[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return spec
+	}
+	return emotionSpecs["neutral"]
+}
+
+// emotionPoseTargets returns the intensity-scaled head pose, gaze offset and
+// spine lean for an emotion.
+func emotionPoseTargets(name string, intensity float32) (pose, gaze euler, lean float32) {
+	spec := emotionSpecFor(name)
+	if intensity < 0 {
+		intensity = 0
+	}
+	if intensity > 1 {
+		intensity = 1
+	}
+	scale := func(e euler) euler {
+		return euler{Pitch: e.Pitch * intensity, Yaw: e.Yaw * intensity, Roll: e.Roll * intensity}
+	}
+	return scale(spec.pose), scale(spec.gaze), spec.lean * intensity
 }
 
 // emotionExpressionNames is every expression any emotion can drive, so the
@@ -54,10 +105,7 @@ var emotionExpressionNames = func() []string {
 }()
 
 func emotionTargets(name string, intensity float32) (map[string]float32, float32) {
-	spec, ok := emotionSpecs[name]
-	if !ok {
-		spec = emotionSpecs["neutral"]
-	}
+	spec := emotionSpecFor(name)
 	if intensity < 0 {
 		intensity = 0
 	}
@@ -91,13 +139,20 @@ func statusPose(phase string) euler {
 }
 
 // emotionBlend crossfades expression weights toward the latest emotion and
-// relaxes back to neutral a few seconds later, like the browser overlay.
+// relaxes back to neutral a few seconds later, like the browser overlay. The
+// head pose, gaze offset and spine lean crossfade with the same rate and
+// decay together, so a shy glance-away or a flabbergasted recoil settles
+// back to neutral instead of snapping.
 type emotionBlend struct {
 	current map[string]float32
 	target  map[string]float32
 	rate    float32 // 1/blend seconds
 	hold    float32 // seconds until neutral
 	named   bool    // an emotion other than neutral is active
+
+	poseCur, poseTgt euler
+	gazeCur, gazeTgt euler
+	leanCur, leanTgt float32
 }
 
 func newEmotionBlend() *emotionBlend {
@@ -126,8 +181,13 @@ func (e *emotionBlend) set(name string, intensity float32) {
 	if blend > 0 {
 		e.rate = 1 / blend
 	}
-	e.hold = 4
-	e.named = name != "neutral" && name != "calm"
+	e.hold = emotionSpecFor(name).hold
+	if e.hold <= 0 {
+		e.hold = defaultEmotionHold
+	}
+	e.poseTgt, e.gazeTgt, e.leanTgt = emotionPoseTargets(name, intensity)
+	lowered := strings.ToLower(strings.TrimSpace(name))
+	e.named = lowered != "neutral" && lowered != "calm"
 }
 
 // update advances the crossfade. Speaking suspends the idle reset so an
@@ -139,6 +199,9 @@ func (e *emotionBlend) update(dt float32, speaking bool) {
 			for _, expr := range emotionExpressionNames {
 				e.target[expr] = 0
 			}
+			e.poseTgt = euler{}
+			e.gazeTgt = euler{}
+			e.leanTgt = 0
 			e.rate = 1 / 0.8
 			e.named = false
 		}
@@ -155,6 +218,29 @@ func (e *emotionBlend) update(dt float32, speaking bool) {
 			cur = max32(want, cur-step)
 		}
 		e.current[expr] = cur
+	}
+	e.poseCur = approachEuler(e.poseCur, e.poseTgt, step)
+	e.gazeCur = approachEuler(e.gazeCur, e.gazeTgt, step)
+	e.leanCur = approachScalar(e.leanCur, e.leanTgt, step)
+}
+
+// approachScalar moves cur toward want by at most step (signed).
+func approachScalar(cur, want, step float32) float32 {
+	if cur < want {
+		return min32(want, cur+step)
+	}
+	if cur > want {
+		return max32(want, cur-step)
+	}
+	return cur
+}
+
+// approachEuler moves each component toward its target by at most step.
+func approachEuler(cur, want euler, step float32) euler {
+	return euler{
+		Pitch: approachScalar(cur.Pitch, want.Pitch, step),
+		Yaw:   approachScalar(cur.Yaw, want.Yaw, step),
+		Roll:  approachScalar(cur.Roll, want.Roll, step),
 	}
 }
 
@@ -200,6 +286,18 @@ type companionState struct {
 	actionUntil         float32
 	actionName          string
 
+	// Physical actions (jump/wave/clap/spin/...) requested by
+	// companion.action or by the emotion reflexes below. The renderer
+	// drains this queue every frame (actions.go); requesting is event-rate,
+	// so the slice never grows in the pose hot path.
+	actionQueue []queuedAction
+	// Emotion reflexes: a congruent physical action sometimes follows a
+	// strong emotion (surprise -> small hop, excited -> clap), gated by a
+	// cooldown so she is not performing constantly.
+	reflexRng      uint32
+	reflexCooldown float32
+	reflexCount    int // diagnostics/tests: reflex actions queued so far
+
 	// Being carried: the pointer's motion drives a dizzy wobble and an
 	// expression that fades back to normal after she is put down.
 	carried     bool
@@ -207,9 +305,16 @@ type companionState struct {
 	dizzy       float32 // 0..1, decays after the drop
 	wobblePhase float32
 
-	// Gaze toward the viewer, eased and clamped like a look-at rig.
-	gazePitch float32
-	gazeYaw   float32
+	// Gaze toward the viewer, driven through a saccade spring and clamped
+	// like a look-at rig. While "thinking" a brief look-down/side aversion
+	// is layered onto the target every so often (see trackGaze).
+	gazePitch   float32
+	gazeYaw     float32
+	gazeVelP    float32
+	gazeVelY    float32
+	gazeRng     uint32
+	aversionAt  float32 // seconds left in the current aversion, 0 = none
+	aversionDue float32 // seconds until the next aversion while thinking
 
 	// diagnostics
 	lastEvent string
@@ -226,12 +331,21 @@ const (
 	maxPendingEnvelopes = 8
 )
 
+// queuedAction is one physical-action request waiting for the renderer.
+type queuedAction struct {
+	name     string
+	duration float32
+}
+
 func newCompanionState(b *bridge) *companionState {
 	return &companionState{
 		bridge:    b,
 		phase:     "idle",
 		emo:       newEmotionBlend(),
 		logEvents: false,
+		// Fixed seed: the reflex sequence is reproducible in tests; the
+		// emotion timings that consume it differ every run in production.
+		reflexRng: 0x51ab3d9e,
 	}
 }
 
@@ -286,16 +400,17 @@ func (c *companionState) update(dt float32) {
 	if c.actionUntil > 0 {
 		c.actionUntil = max32(0, c.actionUntil-dt)
 	}
+	if c.reflexCooldown > 0 {
+		c.reflexCooldown = max32(0, c.reflexCooldown-dt)
+	}
 }
 
 // springHead advances one critically-ish damped spring step and returns the
 // new value and velocity. The slight underdamping gives a small overshoot.
+// The integration itself lives in springStep (idle.go) so every spring in
+// the character shares one substepped integrator.
 func springHead(now, vel, target, dt float32) (float32, float32) {
-	const k = 90.0
-	damping := float32(2 * math.Sqrt(k) * 0.85)
-	acc := (target-now)*k - vel*damping
-	vel += acc * dt
-	return now + vel*dt, vel
+	return springStep(now, vel, target, dt, 90.0, 0.85)
 }
 
 // handleEvent applies one decoded hub notification.
@@ -412,6 +527,9 @@ func (c *companionState) handleEvent(ev bridgeEvent) {
 }
 
 // SetEmotion crossfades the expression toward the named backend emotion.
+// Strong emotions occasionally trigger a congruent physical reflex (a small
+// hop for surprise, a clap for excitement) — see maybeEmotionAction. Internal
+// reactions (carry, landing, pats) call emo.set directly and never reflex.
 func (c *companionState) SetEmotion(name string, intensity float32) {
 	if name == "" {
 		return
@@ -420,6 +538,65 @@ func (c *companionState) SetEmotion(name string, intensity float32) {
 		intensity = 1
 	}
 	c.emo.set(name, intensity)
+	c.maybeEmotionAction(name, intensity)
+}
+
+// emotionReflexCooldownSeconds is the minimum gap between reflex actions.
+const emotionReflexCooldownSeconds = 6.0
+
+// maybeEmotionAction queues a congruent physical action for some strong
+// emotions. Probabilities are deliberately low and the cooldown is long:
+// she reacts, she does not perform. Shy needs no body action — its
+// look-away is already in the expression's gaze offset.
+func (c *companionState) maybeEmotionAction(name string, intensity float32) {
+	if c.speaking || c.reflexCooldown > 0 {
+		return
+	}
+	var act string
+	var prob float32
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "surprised", "shock":
+		if intensity < 0.5 {
+			return
+		}
+		act, prob = "jump", 0.30
+	case "flabbergasted":
+		if intensity < 0.6 {
+			return
+		}
+		act, prob = "jump", 0.35
+	case "excited":
+		act, prob = "clap", 0.40
+	case "happy":
+		if intensity < 0.6 {
+			return
+		}
+		act, prob = "clap", 0.15
+	default:
+		return
+	}
+	if c.reflexRand01() >= prob {
+		return
+	}
+	c.queuePhysicalAction(act, 0)
+	c.reflexCooldown = emotionReflexCooldownSeconds
+	c.reflexCount++
+}
+
+// reflexRand01 advances the reflex xorshift and returns [0,1).
+func (c *companionState) reflexRand01() float32 {
+	if c.reflexRng == 0 {
+		c.reflexRng = 0x51ab3d9e
+	}
+	c.reflexRng ^= c.reflexRng << 13
+	c.reflexRng ^= c.reflexRng >> 17
+	c.reflexRng ^= c.reflexRng << 5
+	return float32(c.reflexRng&0xFFFFFF) / float32(0x1000000)
+}
+
+// queuePhysicalAction appends one renderer action request.
+func (c *companionState) queuePhysicalAction(name string, duration float32) {
+	c.actionQueue = append(c.actionQueue, queuedAction{name: normalizeActionName(name), duration: duration})
 }
 
 // SetPhase applies one turn-taking phase. "wake" is the browser overlay's
@@ -455,14 +632,16 @@ func (c *companionState) SetLipSync(text string, duration float32) {
 func (c *companionState) addTTSChunk(f ttsFrame) {
 	if f.Duration > 0 {
 		live := false
-		if c.lip.active {
+		if c.lip.acceptsLive() {
 			// chat.response is published when the sentence starts and the PCM
 			// is published while it plays, so the common case is a chunk that
 			// belongs to the sentence already on screen. Measured loudness is
 			// folded in as it arrives instead of being filed away for the next
-			// sentence.
+			// sentence. Conversion goes through the syncer's carrying
+			// converter so a chunk that is not a whole number of 40 ms
+			// windows does not drift the envelope behind playback.
 			first := c.lip.awaitingEnergy
-			live = c.lip.appendLive(float32(f.Duration), pcmEnergyWindows(f.PCM, f.SampleRate))
+			live = c.lip.appendLive(float32(f.Duration), c.lip.pcmWindows(f.PCM, f.SampleRate))
 			if live && first && c.logEvents {
 				fmt.Printf("[LIP] measured sentence dur=%.2fs windows=%d\n", f.Duration, len(c.lip.windows))
 			}
@@ -474,7 +653,9 @@ func (c *companionState) addTTSChunk(f ttsFrame) {
 		}
 	}
 	if f.Done {
-		// End of the turn: stop the mouth even if the sentence clock runs long.
+		// End of the turn: flush the live envelope's partial tail window,
+		// then stop the mouth even if the sentence clock runs long.
+		c.lip.finishLive()
 		c.lip.stop()
 		c.viseme, c.mouthOpen = "", 0
 	}
@@ -525,29 +706,57 @@ func (c *companionState) takeEnvelope() *lipEnvelope {
 	return &e
 }
 
-// PlayAction reacts to companion.action / companion.dance. There are no action
-// VRMA clips in the asset set, so the reaction is an expression + head beat
-// rather than a fake full-body motion.
+// PlayAction reacts to companion.action / companion.dance. Physical actions
+// (jump, wave, clap, spin, backflip, bow, dance, walk, run, stop) are queued
+// for the renderer's action player (actions.go), which resolves them to a
+// VRMA clip or a procedural gesture and degrades gracefully when a clip is
+// absent. The expression beat below always plays, so a missing clip still
+// reads as a reaction. Legacy gesture names without a physical form (nod,
+// shake) keep the head-beat reaction only.
 func (c *companionState) PlayAction(action string, duration float32) {
-	if duration <= 0 {
-		duration = 1.2
-	}
-	switch action {
+	name := normalizeActionName(action)
+	switch name {
 	case "dance":
 		c.emo.set("excited", 0.8)
+	case "jump":
+		c.emo.set("surprised", 0.55)
+	case "backflip", "spin":
+		c.emo.set("excited", 0.75)
+	case "bow":
+		c.emo.set("touched", 0.5)
+	case "clap":
+		c.emo.set("happy", 0.6)
+	case "wave":
+		c.emo.set("happy", 0.55)
+	case "run":
+		c.emo.set("excited", 0.5)
+	case "walk":
+		c.emo.set("happy", 0.35)
+	case "stop":
+		// No expression change: stopping is a transport command.
 	case "nod":
 		c.emo.set("happy", 0.45)
 	case "shake":
 		c.emo.set("skeptical", 0.6)
-	case "wave", "greet":
-		c.emo.set("happy", 0.55)
 	default:
 		c.emo.set("touched", 0.5)
 	}
-	c.reaction = "beat"
-	c.reactionTime = duration
-	c.reactionDuration = duration
-	c.actionUntil = duration
+	beat := duration
+	if beat <= 0 {
+		beat = 1.2
+	}
+	if isPhysicalAction(name) {
+		c.queuePhysicalAction(name, duration)
+		// A clip/procedural action owns the body; the legacy head "beat"
+		// would fight it, so only the expression carries the reaction.
+		c.reaction = ""
+		c.reactionTime, c.reactionDuration = 0, 0
+	} else {
+		c.reaction = "beat"
+		c.reactionTime = beat
+		c.reactionDuration = beat
+	}
+	c.actionUntil = beat
 	c.actionName = action
 }
 
@@ -584,16 +793,69 @@ func (c *companionState) onDropped() {
 	c.emo.set("relaxed", 0.5)
 }
 
+// Gaze saccade spring: stiffness 64 (omega 8 rad/s — most of a large gaze
+// shift lands in ~200 ms) at zeta 0.92, so a saccade arrives fast and
+// settles with at most a whisper of overshoot instead of the old constant-
+// rate exponential glide, which read as a slow pan at every distance.
+const (
+	gazeSpringK    = 64.0
+	gazeSpringZeta = 0.92
+	// Thinking aversion: every ~10-18 s of "thinking" she looks down and
+	// aside for 1.4-2.2 s. The offsets are added to the target here and
+	// still pass through the spring and the look-at clamp, so the aversion
+	// is a smooth glance away and back, never a snap.
+	gazeAversionDownRad = 0.16
+	gazeAversionSideRad = 0.12
+)
+
 // trackGaze eases the head toward the viewer. pitch is positive looking down
 // and yaw positive toward +X, both clamped to lookAtLimit like the reference
-// look-at rig, so an extreme head pose never snaps the neck.
+// look-at rig, so an extreme head pose never snaps the neck. The target is
+// chased with a second-order spring (fast move, damped settle) rather than
+// a plain exponential.
 func (c *companionState) trackGaze(pitch, yaw, dt float32) {
 	const lookAtLimit = 0.6 // ~35 degrees
+	if dt < 0 {
+		dt = 0
+	}
+	// Emotion gaze offset (shy looks down/aside, thinking looks up): it is
+	// part of the target, so it still passes through the spring and clamp.
+	pitch += c.emo.gazeCur.Pitch
+	yaw += c.emo.gazeCur.Yaw
+	// Thinking aversion timers run only while thinking; outside it the
+	// aversion simply expires through the spring.
+	if c.phase == "thinking" && dt > 0 {
+		if c.aversionAt > 0 {
+			c.aversionAt -= dt
+			if c.aversionAt > 0 {
+				pitch += gazeAversionDownRad
+				yaw -= gazeAversionSideRad
+			}
+		} else {
+			c.aversionDue -= dt
+			if c.aversionDue <= 0 {
+				if c.gazeRng == 0 {
+					c.gazeRng = 0x27d4eb2f
+				}
+				c.gazeRng ^= c.gazeRng << 13
+				c.gazeRng ^= c.gazeRng >> 17
+				c.gazeRng ^= c.gazeRng << 5
+				r := float32(c.gazeRng&0xFFFFFF) / float32(0x1000000)
+				c.aversionAt = 1.4 + 0.8*r
+				c.aversionDue = 10 + 8*r
+				pitch += gazeAversionDownRad
+				yaw -= gazeAversionSideRad
+			}
+		}
+	}
 	pitch = max32(-lookAtLimit, min32(lookAtLimit, pitch))
 	yaw = max32(-lookAtLimit, min32(lookAtLimit, yaw))
-	k := 1 - float32(math.Exp(-8*float64(dt)))
-	c.gazePitch += (pitch - c.gazePitch) * k
-	c.gazeYaw += (yaw - c.gazeYaw) * k
+	c.gazePitch, c.gazeVelP = springStep(c.gazePitch, c.gazeVelP, pitch, dt, gazeSpringK, gazeSpringZeta)
+	c.gazeYaw, c.gazeVelY = springStep(c.gazeYaw, c.gazeVelY, yaw, dt, gazeSpringK, gazeSpringZeta)
+	// Zeta 0.92 overshoots by <1%, but the look-at limit is a hard rig
+	// limit: keep the settled value inside it even mid-overshoot.
+	c.gazePitch = max32(-lookAtLimit, min32(lookAtLimit, c.gazePitch))
+	c.gazeYaw = max32(-lookAtLimit, min32(lookAtLimit, c.gazeYaw))
 }
 
 // onLanded reacts to a hard landing with a startled face and a short nod.
@@ -658,18 +920,41 @@ func (c *companionState) apply(d *characterData) {
 	for name, w := range c.emo.current {
 		d.setExpression(name, w)
 	}
-	// Mouth shapes: keep any vowel contribution the emotion already set, then
-	// let lip sync raise the active one.
+	// Mouth shapes: lip sync is the LAST writer while a sentence is playing.
+	// An active viseme takes its measured openness even when that is smaller
+	// than the emotion's aa (a shocked jaw drop must close to speak), and
+	// non-active vowels go to zero so a pause closes the mouth. When no
+	// sentence is active the emotion's vowels stand (shock/flabbergasted).
 	for _, v := range mouthVowels {
-		base := c.emo.current[v]
-		if v == c.viseme && c.mouthOpen > base {
-			base = c.mouthOpen
+		w := c.emo.current[v]
+		if c.lip.active {
+			w = 0
+			if v == c.viseme {
+				w = c.mouthOpen
+			}
+		} else if v == c.viseme && c.mouthOpen > w {
+			w = c.mouthOpen
 		}
-		d.setExpression(v, base)
+		d.setExpression(v, w)
 	}
 
-	// Head pose: status beat + the current reaction.
+	// Head pose: status beat + emotion pose + the current reaction.
 	offset := c.poseNow
+	offset.Pitch += c.emo.poseCur.Pitch
+	offset.Yaw += c.emo.poseCur.Yaw
+	offset.Roll += c.emo.poseCur.Roll
+	// Emotion spine lean (recoil for shock, fold for sad/stressed), split
+	// between spine and chest like the breath does.
+	if c.emo.leanCur != 0 {
+		if node, ok := d.Humanoid["spine"]; ok && node >= 0 && node < len(d.Local) {
+			q := quatX(c.emo.leanCur * 0.6)
+			d.Local[node].Rotation = mulQuat(q, d.Local[node].Rotation)
+		}
+		if node, ok := d.Humanoid["chest"]; ok && node >= 0 && node < len(d.Local) {
+			q := quatX(c.emo.leanCur * 0.4)
+			d.Local[node].Rotation = mulQuat(q, d.Local[node].Rotation)
+		}
+	}
 	// Gaze is distributed like a real look-at: the eyes lead with up to the
 	// VRM's look-at range, then the neck and head take the remainder. The eye
 	// part is applied to the eye bones below (they are head children).

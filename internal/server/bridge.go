@@ -76,9 +76,11 @@ func (b *Bridge) subscribe(bus interfaces.EventBus) {
 	bus.Subscribe("emotion.mai", func(event interfaces.Event) {
 		emotion, _ := event.Payload["emotion"].(string)
 		intensity, _ := event.Payload["intensity"].(float64)
+		action, _ := event.Payload["action"].(string)
 		b.hub.BroadcastNotification(NotifEmotionMai, EmotionDetectedParams{
 			Emotion:   emotion,
 			Intensity: intensity,
+			Action:    action,
 		}, event.TurnID)
 		p := b.hub.Presence()
 		p.Emotion, p.Intensity = emotion, intensity

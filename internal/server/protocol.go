@@ -166,6 +166,9 @@ type TTSChunkParams struct {
 type EmotionDetectedParams struct {
 	Emotion   string  `json:"emotion"`
 	Intensity float64 `json:"intensity"`
+	// Action is an optional physical-action hint (jump/clap/wave/...) the
+	// renderer may perform alongside the expression; empty = none.
+	Action string `json:"action,omitempty"`
 }
 
 // ConfigUpdateParams is sent by the client to change settings.

@@ -276,3 +276,157 @@ func colourVoice(samples []float32, cfg colourConfig) []float32 {
 	}
 	return limited
 }
+
+// streamColour is the chunk-wise counterpart of colourVoice for engines
+// that deliver audio incrementally (Pocket). Pitch must already be unity
+// (the buffered path handles pitch shifting). Exciter/loudness calibration
+// that colourVoice derives from the whole sentence is instead derived from
+// a short pre-roll (0.5 s) and then held for the rest of the sentence;
+// filter states carry across chunks. push returns coloured chunks ready to
+// play (empty until calibrated); flush emits the remainder for sentences
+// shorter than the pre-roll.
+type streamColour struct {
+	cfg colourConfig
+
+	presenceHP, airHP, airLP, clarity *biquad
+	exciterOn                         bool
+
+	pre     []float32 // raw pre-roll samples awaiting calibration
+	presBuf []float32 // presence-filtered pre-roll (exciter only)
+	peak    float64
+
+	calibrated bool
+	excScale   float64
+	airGain    float64
+	loudGain   float64
+	loudOn     bool
+}
+
+func newStreamColour(cfg colourConfig) *streamColour {
+	s := &streamColour{cfg: cfg}
+	if cfg.exciter.amount > 0 && cfg.exciter.presence < cfg.exciter.bandLo && cfg.exciter.bandLo < cfg.exciter.bandHi {
+		s.exciterOn = true
+		s.presenceHP = biquadHighpass(cfg.sampleRate, cfg.exciter.presence, 0.707)
+		s.airHP = biquadHighpass(cfg.sampleRate, cfg.exciter.bandLo, 0.707)
+		s.airLP = biquadLowpass(cfg.sampleRate, cfg.exciter.bandHi, 0.707)
+	}
+	if cfg.exciter.amount > 0 && cfg.sampleRate >= 16000 {
+		s.clarity = biquadPeaking(cfg.sampleRate, 3800, 1.0, 1.2)
+	}
+	return s
+}
+
+// presenceOf filters one sample through the presence high-pass, mirroring
+// applyExciter's NaN guard.
+func (s *streamColour) presenceOf(v float32) float64 {
+	x := float64(v)
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return 0
+	}
+	p := s.presenceHP.process(x)
+	if a := math.Abs(p); a > s.peak {
+		s.peak = a
+	}
+	return p
+}
+
+func (s *streamColour) push(samples []float32) [][]float32 {
+	if len(samples) == 0 {
+		return nil
+	}
+	if s.calibrated {
+		return [][]float32{s.processChunk(samples)}
+	}
+	s.pre = append(s.pre, samples...)
+	if s.exciterOn {
+		for _, v := range samples {
+			s.presBuf = append(s.presBuf, float32(s.presenceOf(v)))
+		}
+	}
+	if len(s.pre) < s.cfg.sampleRate/2 {
+		return nil
+	}
+	return [][]float32{s.calibrate()}
+}
+
+func (s *streamColour) flush() [][]float32 {
+	if s.calibrated || len(s.pre) == 0 {
+		return nil
+	}
+	return [][]float32{s.calibrate()}
+}
+
+// calibrate derives exciter/loudness gains from the pre-roll, advances the
+// air-band filters over the pre-roll's presence signal (so their state is
+// correct for what follows), and returns the coloured pre-roll.
+func (s *streamColour) calibrate() []float32 {
+	dry := s.pre
+	var air []float32
+	if s.exciterOn {
+		rawRMS := rmsLevel(s.presBuf)
+		dryRMS := rmsLevel(dry)
+		if s.peak >= 1e-9 && dryRMS > 0 && rawRMS >= 0.02*dryRMS {
+			s.excScale = 0.5 / s.peak
+			air = s.genAir(s.presBuf)
+			if airRMS := rmsLevel(air); airRMS >= 1e-9 {
+				s.airGain = s.cfg.exciter.amount * dryRMS / airRMS
+				if maxGain := 0.30 / peakOf(air); s.airGain > maxGain {
+					s.airGain = maxGain
+				}
+			}
+		}
+	}
+	if s.cfg.targetRMS > 0 {
+		if g, ok := loudnessGain(dry, s.cfg.sampleRate, s.cfg.targetRMS); ok {
+			s.loudGain, s.loudOn = g, true
+		}
+	}
+	s.calibrated = true
+	out := s.mix(dry, air)
+	s.pre, s.presBuf = nil, nil
+	return out
+}
+
+// genAir runs the presence signal through the harmonic generator + air-band
+// filters, advancing their state.
+func (s *streamColour) genAir(presence []float32) []float32 {
+	air := make([]float32, len(presence))
+	for i, p := range presence {
+		h := float64(p) * s.excScale
+		h *= math.Abs(h)
+		air[i] = float32(s.airLP.process(s.airHP.process(h)))
+	}
+	return air
+}
+
+func (s *streamColour) processChunk(samples []float32) []float32 {
+	if !s.exciterOn || s.airGain == 0 {
+		return s.mix(samples, nil)
+	}
+	pres := make([]float32, len(samples))
+	for i, v := range samples {
+		pres[i] = float32(s.presenceOf(v))
+	}
+	return s.mix(samples, s.genAir(pres))
+}
+
+// mix applies exciter mix, clarity EQ, loudness gain and the trim/limiter
+// in colourVoice's order. air may be nil (no exciter contribution).
+func (s *streamColour) mix(dry, air []float32) []float32 {
+	trim := float64(s.cfg.volume * s.cfg.outputGain)
+	out := make([]float32, len(dry))
+	for i, v := range dry {
+		y := float64(v)
+		if air != nil {
+			y += s.airGain * float64(air[i])
+		}
+		if s.clarity != nil {
+			y = s.clarity.process(y)
+		}
+		if s.loudOn {
+			y = softLimit(y * s.loudGain)
+		}
+		out[i] = float32(softLimit(y * trim))
+	}
+	return out
+}
