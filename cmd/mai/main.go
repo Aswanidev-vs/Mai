@@ -1036,6 +1036,15 @@ func main() {
 		ttsSentCh <- ttsItem{seq: seq, final: true}
 	}
 
+	// effectivePitch is the pitch renderSentence actually applies: shaping
+	// is opt-in, so most sentences run at unity (and can stream chunk-wise).
+	effectivePitch := func(p float32) float32 {
+		if !cfg.TTS.PitchShift || p == 0 {
+			return 1.0
+		}
+		return p
+	}
+
 	// renderSentence synthesizes ONE sentence ahead of playback (prefetch). It
 	// is called by the renderer goroutine while the previous sentence is still
 	// playing, so Supertonic's ~0.6-2.2s synthesis latency overlaps with audio
@@ -1059,12 +1068,7 @@ func main() {
 		// rather than from the engine's own (very low) output level.
 		// Pitch is only honoured when enabled; otherwise every sentence keeps
 		// the style's constant pitch, which is what keeps a clone recognisable.
-		if !cfg.TTS.PitchShift {
-			pitch = 1.0
-		}
-		if pitch == 0 {
-			pitch = 1.0
-		}
+		pitch = effectivePitch(pitch)
 
 		// Collect the raw engine output first, then run the colour chain once
 		// over the whole sentence: the pitch shifter needs the complete buffer,
@@ -1117,6 +1121,57 @@ func main() {
 		return rendered
 	}
 
+	// synthesizeStream renders one sentence chunk-wise: engine callbacks are
+	// coloured incrementally (streamColour) and forwarded to chunks as they
+	// are produced, so playback starts after the first ~0.5 s of audio instead
+	// of after the whole sentence. Runs on the renderer goroutine; the caller
+	// (renderer loop) must have already handed the player an item carrying
+	// chunks+abort. Sends fail fast when abort closes (player dropped the
+	// item) or the turn is superseded.
+	synthesizeStream := func(text string, speed, volume float32, seq int64, chunks chan<- []float32, abort <-chan struct{}) {
+		if speed == 0 {
+			speed = ttsDefaultSpeed
+		}
+		if volume == 0 {
+			volume = 1.0
+		}
+		volume = float32(math.Max(0.5, math.Min(1.2, float64(volume))))
+		sc := newStreamColour(colourConfig{
+			sampleRate: ttsSampleRate,
+			volume:     volume,
+			pitch:      1.0,
+			outputGain: ttsOutputGain,
+			targetRMS:  voiceTargetRMS,
+			exciter:    exciterCfg,
+		})
+		send := func(c []float32) bool {
+			select {
+			case chunks <- c:
+				return true
+			case <-abort:
+				return false
+			case <-ttsShutdown:
+				return false
+			}
+		}
+		deliver := func(samples []float32) bool {
+			if seq > 0 && seq < latestTurn.Load() {
+				return false
+			}
+			for _, coloured := range sc.push(samples) {
+				if !send(coloured) {
+					return false
+				}
+			}
+			return true
+		}
+		synthesizeFixed(text, speed, volume, 1.0, ttsSampleRate, synthesize, deliver)
+		for _, coloured := range sc.flush() {
+			send(coloured)
+		}
+		close(chunks)
+	}
+
 	// playRendered plays pre-rendered samples, halting immediately if a
 	// barge-in sets stopPlayback mid-utterance. It reports whether the audio
 	// was rendered on the local speaker (and so mirrored to the browser as a
@@ -1125,6 +1180,12 @@ func main() {
 		local := cfg.Audio.TTSPlayLocalAlways || !companionHasClient()
 		if len(samples) == 0 {
 			return local
+		}
+		// Fresh interpolation history per sentence: the shared resampler
+		// otherwise splices the previous sentence's tail into this onset.
+		ttsToBrowserResampler.reset()
+		if !local {
+			ttsToEchoResampler.reset()
 		}
 		// 200 ms of audio at the ENGINE's rate. This was a hardcoded 8820 samples
 		// (200 ms at 44.1 kHz), which is 367 ms of a 24 kHz Pocket buffer, and
@@ -1190,6 +1251,97 @@ func main() {
 			}
 		}
 
+		lastResponseMu.Lock()
+		lastResponseTime = time.Now()
+		lastResponseMu.Unlock()
+		return local
+	}
+
+	// playRenderedStream plays a streaming item as its coloured chunks arrive
+	// from the renderer, slicing them into ~200 ms pieces with the same
+	// publish/device pacing as playRendered. The player owns abort exactly
+	// once: the local generator closes it on return, the browser loop closes
+	// it on exit, and drop paths in the player loop close it for items that
+	// never start playing.
+	playRenderedStream := func(item ttsItem) bool {
+		local := cfg.Audio.TTSPlayLocalAlways || !companionHasClient()
+		chunkFrames := ttsSampleRate / 5
+		if chunkFrames < 1 {
+			chunkFrames = 8820
+		}
+		ttsToBrowserResampler.reset()
+		var acc []float32
+		var total int64 // engine-rate samples consumed, for cumulative duration
+		prosodyDone := false
+		// pullPiece returns the next ~200 ms piece at the engine rate, or nil
+		// once the stream is closed and drained. Single-consumer only.
+		pullPiece := func() []float32 {
+			for len(acc) < chunkFrames {
+				c, ok := <-item.chunks
+				if !ok {
+					break
+				}
+				acc = append(acc, c...)
+			}
+			if len(acc) == 0 {
+				return nil
+			}
+			n := len(acc)
+			if n > chunkFrames {
+				n = chunkFrames
+			}
+			piece := acc[:n]
+			acc = append([]float32(nil), acc[n:]...)
+			total += int64(n)
+			return piece
+		}
+		noteProsody := func(resampled []float32) {
+			if !prosodyDone {
+				prosodyDone = true
+				publishProsody(bus, speechProsody.Analyze(resampled, 44100))
+			}
+		}
+		if local {
+			_ = playAudioStreaming(ctx, 44100, &stopPlayback, func(ch chan<- []float32) {
+				defer close(item.abort)
+				for {
+					if atomic.LoadInt32(&stopPlayback) != 0 {
+						return
+					}
+					piece := pullPiece()
+					if piece == nil {
+						return
+					}
+					resampled := ttsToBrowserResampler.resample(piece)
+					noteProsody(resampled)
+					publishTTSAudioChunk(bus, resampled, 44100, false, true, float64(total)/float64(ttsSampleRate))
+					ch <- resampled
+				}
+			})
+		} else {
+			ttsToEchoResampler.reset()
+			for {
+				if atomic.LoadInt32(&stopPlayback) != 0 {
+					break
+				}
+				piece := pullPiece()
+				if piece == nil {
+					break
+				}
+				refBuffer.Push(ttsToEchoResampler.resample(piece))
+				resampled := ttsToBrowserResampler.resample(piece)
+				noteProsody(resampled)
+				publishTTSAudioChunk(bus, resampled, 44100, false, false, float64(total)/float64(ttsSampleRate))
+				dur := time.Duration(float64(len(piece)) / float64(ttsSampleRate) * float64(time.Second))
+				select {
+				case <-ctx.Done():
+					close(item.abort)
+					return local
+				case <-time.After(dur):
+				}
+			}
+			close(item.abort)
+		}
 		lastResponseMu.Lock()
 		lastResponseTime = time.Now()
 		lastResponseMu.Unlock()
@@ -1289,6 +1441,17 @@ func main() {
 				batchedSeq = item.seq
 			}
 
+			// Unity pitch streams chunk-wise (playback starts at the first
+			// coloured chunk, not after the whole sentence); any real pitch
+			// shift keeps the buffered whole-sentence path below.
+			if math.Abs(float64(effectivePitch(item.pitch)-1)) < pitchShiftDeadZone {
+				chunks := make(chan []float32, 4)
+				abort := make(chan struct{})
+				ttsRenderedCh <- ttsItem{text: text, seq: item.seq, chunks: chunks, abort: abort}
+				synthesizeStream(text, item.speed, item.volume, item.seq, chunks, abort)
+				continue
+			}
+
 			samples := renderSentence(text, item.speed, item.volume, item.pitch, item.seq)
 			if samples == nil {
 				// Superseded while synthesizing.
@@ -1358,6 +1521,9 @@ func main() {
 				if item.seq > 0 && item.seq < latestTurn.Load() {
 					log.Printf("[TTS-PLAYER] Dropping superseded sentence (turn %d < %d): %.60s...",
 						item.seq, latestTurn.Load(), item.text)
+					if item.chunks != nil {
+						close(item.abort) // unblock the renderer's synth sends
+					}
 					continue
 				}
 				if item.seq > playingSeq {
@@ -1381,6 +1547,9 @@ func main() {
 				// turn starts).
 				if turnOpen && atomic.LoadInt32(&stopPlayback) != 0 {
 					log.Printf("[TTS-PLAYER] Turn %d halted, dropping: %.60s...", item.seq, item.text)
+					if item.chunks != nil {
+						close(item.abort)
+					}
 					continue
 				}
 				log.Printf("[TTS-PLAYER] Playing sentence (len=%d, turn=%d): %.80s...", len(item.text), item.seq, item.text)
@@ -1391,7 +1560,9 @@ func main() {
 				atomic.StoreInt32(&isSpeaking, 1)
 				atomic.StoreInt32(&ttsPlaying, 1)
 				publishPhase(bus, "speaking")
-				publishProsody(bus, speechProsody.Analyze(item.samples, 44100))
+				if item.chunks == nil {
+					publishProsody(bus, speechProsody.Analyze(item.samples, 44100))
+				}
 				if !turnOpen {
 					refBuffer.Clear()
 					echoCanceller.Reset()
@@ -1411,7 +1582,11 @@ func main() {
 				// on the same timeline (TTS/LLM streaming sync).
 				publishTranscript(bus, item.text, false)
 				turnOpen = true
-				mirrored = playRendered(item.samples)
+				if item.chunks != nil {
+					mirrored = playRenderedStream(item)
+				} else {
+					mirrored = playRendered(item.samples)
+				}
 				log.Printf("[TTS-PLAYER] Finished playing sentence, queue_depth=%d", len(ttsRenderedCh))
 			}
 		}

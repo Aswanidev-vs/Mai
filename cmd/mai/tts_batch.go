@@ -15,6 +15,13 @@ type ttsItem struct {
 	seq     int64     // orchestrator turn id; every sentence of one reply shares it
 	final   bool      // end-of-turn marker: nothing follows for this turn
 	samples []float32 // pre-rendered audio (filled by the renderer, native rate)
+
+	// Streaming items (pitch == 1): samples stays nil and coloured chunks
+	// arrive on chunks while the engine synthesizes; closing abort makes
+	// the renderer's sends fail so synthesis stops promptly when the
+	// player drops the item (superseded or halted turn).
+	chunks chan []float32
+	abort  chan struct{}
 }
 
 // drainTTSBatch merges the sentences already queued behind first into one

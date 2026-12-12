@@ -368,6 +368,72 @@ func TestColourVoiceChain(t *testing.T) {
 	t.Log("[COLOUR] master trim applied correctly")
 }
 
+// TestStreamColourChunks feeds a voice-like signal in 100 ms chunks through
+// the streaming colour processor: total length is preserved, output stays
+// bounded and finite, loudness is raised toward target, and short inputs
+// still flush intact.
+func TestStreamColourChunks(t *testing.T) {
+	sr := 24000
+	src := sine(sr, 2.0, 300, 900, 1800, 3600, 4500)
+	for i := range src {
+		src[i] *= 0.12 // quiet, like Pocket's raw output
+	}
+	cfg := colourConfig{sampleRate: sr, volume: 1, pitch: 1, outputGain: 1,
+		targetRMS: dbfsToLinear(voiceTargetRMSDefault), exciter: defaultExciterConfig(sr, 0.25)}
+	sc := newStreamColour(cfg)
+	var out []float32
+	for off := 0; off < len(src); off += sr / 10 {
+		end := minInt(off+sr/10, len(src))
+		for _, c := range sc.push(src[off:end]) {
+			out = append(out, c...)
+		}
+	}
+	for _, c := range sc.flush() {
+		out = append(out, c...)
+	}
+	if len(out) != len(src) {
+		t.Fatalf("streamed length %d, want %d", len(out), len(src))
+	}
+	for i, v := range out {
+		if v != v || v > 1.0 || v < -1.0 {
+			t.Fatalf("sample %d out of range: %v", i, v)
+		}
+	}
+	if rmsLevel(out) <= rmsLevel(src) {
+		t.Errorf("loudness not raised: in rms %.4f out %.4f", rmsLevel(src), rmsLevel(out))
+	}
+
+	// Shorter than the pre-roll: push buffers, flush emits everything.
+	sc2 := newStreamColour(cfg)
+	short := sine(sr, 0.2, 440)
+	if got := sc2.push(short); got != nil {
+		t.Fatalf("pre-roll chunk emitted early: %d chunks", len(got))
+	}
+	flushed := sc2.flush()
+	total := 0
+	for _, c := range flushed {
+		total += len(c)
+	}
+	if total != len(short) {
+		t.Fatalf("flush length %d, want %d", total, len(short))
+	}
+
+	// Silence stays silence (and never NaN).
+	sc3 := newStreamColour(cfg)
+	var sil []float32
+	for _, c := range sc3.push(make([]float32, sr/2)) {
+		sil = append(sil, c...)
+	}
+	for _, c := range sc3.flush() {
+		sil = append(sil, c...)
+	}
+	for i, v := range sil {
+		if v != 0 {
+			t.Fatalf("silence sample %d = %v, want 0", i, v)
+		}
+	}
+}
+
 // TestLoudnessNormalisationFixesQuietEngineOutput pins the measured defect:
 // Pocket emits rms 0.0544 (-25.3 dBFS) with a peak of 0.486, and the chain used
 // to pass that through at unity gain — which is the "the volume is at 100% and
