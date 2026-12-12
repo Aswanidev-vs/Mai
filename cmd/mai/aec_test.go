@@ -448,6 +448,122 @@ func TestEchoCanceller_ResetRacesProcessCleanlyAndStillConverges(t *testing.T) {
 		"the canceller must still converge after Reset raced it")
 }
 
+// TestEchoCanceller_FrozenAdaptationLeavesWeightsUnchangedAndProducesResidual
+// pins the double-talk freeze: while frozen, Process must still return the
+// residual but must not let near-end speech move the weights, and Reset must
+// hand adaptation back.
+func TestEchoCanceller_FrozenAdaptationLeavesWeightsUnchangedAndProducesResidual(t *testing.T) {
+	const n, L = 400, 256
+	ref := newSpeakerRef(4 * 16000)
+	ec := &EchoCanceller{ref: ref, L: L, w: make([]float32, L), mu: 0.5, eps: 1e-4}
+	sig := randomSignal(L+8*n, 11, 0.3)
+	ref.Push(make([]float32, L))
+
+	offset := 0
+	process := func(seed int64) []float32 {
+		ref.Push(sig[offset : offset+n])
+		offset += n
+		// Uncorrelated mic signal: near-end speech the freeze must not learn.
+		return ec.Process(randomSignal(n, seed, 0.3))
+	}
+
+	// Unfrozen (the existing behaviour): NLMS updates the weights.
+	before := append([]float32(nil), ec.w...)
+	process(101)
+	assert.NotEqual(t, before, ec.w,
+		"unfrozen Process must update the weights")
+
+	// Snapshot a genuinely nonzero filter so the frozen comparison below
+	// cannot pass vacuously on an all-zero slice.
+	snapshot := append([]float32(nil), ec.w...)
+	nonzero := false
+	for _, v := range snapshot {
+		if v != 0 {
+			nonzero = true
+			break
+		}
+	}
+	require.True(t, nonzero, "fixture must produce nonzero weights before freezing")
+
+	ec.SetAdaptationFrozen(true)
+	var frozenOut []float32
+	for f := 0; f < 3; f++ {
+		frozenOut = process(int64(200 + f))
+	}
+	assert.Equal(t, snapshot, ec.w,
+		"frozen Process must leave the weights byte-identical across frames")
+	require.Len(t, frozenOut, n)
+	assert.Greater(t, rmsOf(frozenOut), 0.0,
+		"frozen Process must still produce a residual for uncorrelated input")
+
+	// Reset clears the freeze (and the weights), so adaptation resumes.
+	ec.Reset()
+	assert.Equal(t, int32(0), atomic.LoadInt32(&ec.frozen),
+		"Reset must clear the adaptation freeze")
+	afterReset := append([]float32(nil), ec.w...)
+	process(301)
+	assert.NotEqual(t, afterReset, ec.w,
+		"Process must adapt again after Reset clears the freeze")
+}
+
+// TestEchoCanceller_SetAdaptationFrozenRacesProcessCleanly hammers the atomic
+// freeze flag from one goroutine while Process runs on another. Silence under
+// -race is the assertion; the final unfrozen frame proves the toggle left the
+// adapter still able to learn.
+func TestEchoCanceller_SetAdaptationFrozenRacesProcessCleanly(t *testing.T) {
+	const n, L = 400, 256
+	const frames = 16
+	ref := newSpeakerRef(4 * 16000)
+	ec := &EchoCanceller{ref: ref, L: L, w: make([]float32, L), mu: 0.5, eps: 1e-4}
+	sig := randomSignal(L+(frames+1)*n, 77, 0.3)
+	ref.Push(make([]float32, L))
+
+	firstToggle := make(chan struct{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var toggles atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var once sync.Once
+		frozen := false
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			frozen = !frozen
+			ec.SetAdaptationFrozen(frozen)
+			toggles.Add(1)
+			once.Do(func() { close(firstToggle) })
+			runtime.Gosched()
+		}
+	}()
+
+	// Handshake, as in the Reset race test: prove overlap by construction
+	// rather than by a scheduling-count threshold.
+	<-firstToggle
+	for f := 0; f < frames; f++ {
+		t0 := f * n
+		ref.Push(sig[t0 : t0+n])
+		out := ec.Process(randomSignal(n, int64(400+f), 0.3))
+		require.Len(t, out, n)
+	}
+	close(stop)
+	wg.Wait()
+
+	assert.Greater(t, toggles.Load(), int64(0),
+		"the toggle goroutine must overlap the Process loop")
+
+	ec.SetAdaptationFrozen(false)
+	before := append([]float32(nil), ec.w...)
+	ref.Push(sig[frames*n : (frames+1)*n])
+	ec.Process(randomSignal(n, 999, 0.3))
+	assert.NotEqual(t, before, ec.w,
+		"the canceller must still adapt after SetAdaptationFrozen raced it")
+}
+
 // TestResampler_ResetClearsHistoryWithoutMovingTheTimeline pins the two
 // properties the barge-in flush leans on: the spline stops reaching back across
 // the cut, and the output stays aligned with the input timeline.
