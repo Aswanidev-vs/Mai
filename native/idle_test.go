@@ -85,11 +85,23 @@ func TestProceduralIdleStaysInBoundsAndMoves(t *testing.T) {
 		if absf(f.head[2]) > 0.22 || absf(f.head[1]) > 0.22 || absf(f.head[0]) > 0.22 {
 			t.Fatalf("frame %d head offset %v too large", i, f.head)
 		}
-		if rotVecLen(f.upperArm[0]) > 0.22 || rotVecLen(f.upperArm[1]) > 0.22 {
+		// Upper-arm offsets include the measured palm twist (up to
+		// idlePalmTwistMax around the arm axis, which does not swing the arm
+		// direction) on top of relaxation+sway; forearms include the
+		// relaxed elbow bend. Bounds are the designed caps, not the old
+		// micro-sway-only limits.
+		if rotVecLen(f.upperArm[0]) > idlePalmTwistMax+idleArmRelaxMaxRad+idleArmSwayRad*2+0.05 || rotVecLen(f.upperArm[1]) > idlePalmTwistMax+idleArmRelaxMaxRad+idleArmSwayRad*2+0.05 {
 			t.Fatalf("frame %d upper-arm offset too large: %v / %v", i, f.upperArm, f.lowerArm)
 		}
-		if rotVecLen(f.lowerArm[0]) > 0.09 || rotVecLen(f.lowerArm[1]) > 0.09 {
+		if rotVecLen(f.lowerArm[0]) > idleForearmMaxRad+idleForearmSwayRad+0.05 || rotVecLen(f.lowerArm[1]) > idleForearmMaxRad+idleForearmSwayRad+0.05 {
 			t.Fatalf("frame %d forearm offset too large: %v", i, f.lowerArm)
+		}
+		for si := 0; si < 2; si++ {
+			for _, fv := range f.fingers[si] {
+				if !finiteVec(fv) || rotVecLen(fv) > 0.30 {
+					t.Fatalf("frame %d finger offset bad: %v", i, fv)
+				}
+			}
 		}
 		if i > 60 && rotVecLen(f.upperArm[0]) > 1e-4 {
 			armMoved = true

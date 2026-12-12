@@ -48,12 +48,23 @@ const (
 	// angle between the arm's current direction and "hanging down, slightly
 	// inward", computed from the model's own rest pose at init (see
 	// measureArms); the cap means an authored raised-arm clip is shaded by
-	// at most ~4 degrees, never overridden.
-	idleArmRelaxFrac   = 0.12
-	idleArmRelaxMaxRad = 0.07
-	idleArmSwayRad     = 0.016 // lagged micro-sway around the relaxation target, phase differs per side
-	idleForearmMaxRad  = 0.045
-	idleForearmSwayRad = 0.011 // forearm sway is smaller and later than the upper arm's
+	// at most ~9 degrees, never overridden. Palm twist (rotating the palm
+	// from facing forward to facing the thigh), elbow bend and finger curl
+	// are likewise measured from rest geometry — they are what actually
+	// separates a hanging human arm from a mannequin's.
+	idleArmRelaxFrac   = 0.35
+	idleArmRelaxMaxRad = 0.16
+	idleArmSwayRad     = 0.030 // lagged micro-sway around the relaxation target, phase differs per side
+	idleForearmMaxRad  = 0.30  // total forearm offset cap, including elbow bend below
+	idleForearmSwayRad = 0.020 // forearm sway is smaller and later than the upper arm's
+	idlePalmTwistFrac  = 0.85  // fraction of the measured palm-inward angle actually applied
+	idlePalmTwistMax   = 1.25  // rad cap on palm twist (full inward is ~90 deg)
+	idleElbowBendL     = 0.20  // relaxed elbow bend, left
+	idleElbowBendR     = 0.27  // right (dominant side bends a touch more: breaks mirror symmetry)
+	idleFingerCurlProx = 0.17  // relaxed finger curl is distributed along the finger
+	idleFingerCurlMid  = 0.21
+	idleFingerCurlDist = 0.17
+	idleThumbCurl      = 0.13
 
 	// Second-order lags for the arms: stiffness/damping chosen so the arms
 	// trail chest and breath motion by a few hundred milliseconds instead
@@ -114,6 +125,7 @@ const (
 type proceduralFrame struct {
 	hips, spine, chest, neck, head [3]float32
 	upperArm, lowerArm             [2][3]float32 // [0] = left, [1] = right
+	fingers                        [2][15][3]float32
 }
 
 var idleArmBoneNames = [2][2]string{
@@ -126,6 +138,15 @@ var idleArmBoneNames = [2][2]string{
 // the direction the upper arm points in its own bone space, and the world
 // down/inward/forward directions expressed in the upper arm's parent space
 // (where the offset rotation is applied).
+// fingerMeasure is one finger bone's measured curl axis (in its parent
+// space, from rest geometry) and relaxed-curl amount for this frame.
+type fingerMeasure struct {
+	bone  int
+	axis  [3]float32
+	amt   float32
+	phase float32
+}
+
 type armMeasure struct {
 	upper, fore   int
 	side          float32 // +1 = model's left (+X world at rest), -1 = right
@@ -133,6 +154,11 @@ type armMeasure struct {
 	desiredParent [3]float32 // hanging-down direction tilted slightly inward, parent space
 	forwardParent [3]float32
 	forwardFore   [3]float32 // forward axis in the forearm's parent (upper arm) space
+	palmTwist     float32    // signed angle around the arm axis turning the palm inward (parent space)
+	bendAxis      [3]float32 // elbow flexion axis in upper-arm space
+	bendAmt       float32
+	fingers       [15]fingerMeasure
+	fingerCount   int
 	ok            bool
 }
 
@@ -422,9 +448,120 @@ func (p *proceduralIdle) measureArms(d *characterData) {
 		inwardParent := normalizeOr(quatRotateVec(invParent, [3]float32{-m.side, 0, 0}), [3]float32{-m.side, 0, 0})
 		m.desiredParent = normalizeOr(add3(downParent, scale3(inwardParent, 0.35)), downParent)
 		m.forwardFore = normalizeOr(quatRotateVec(quatInverseNorm(upperQ), [3]float32{0, 0, 1}), [3]float32{0, 0, 1})
+		m.bendAxis = normalizeOr(cross3(m.dirLocal, m.forwardFore), [3]float32{1, 0, 0})
+		if side == 0 {
+			m.bendAmt = idleElbowBendL
+		} else {
+			m.bendAmt = idleElbowBendR
+		}
+		m.measurePalmAndFingers(d, side, invParent, inwardParent, parentQ)
 		m.ok = true
 		p.arms[side] = m
 	}
+}
+
+// measurePalmAndFingers derives, from rest geometry only: the signed twist
+// around the arm axis that turns the palm from forward-facing to facing the
+// thigh, and per-finger curl axes (each rotating the fingertip toward the
+// palm). Palm normal is approximated as cross(fingerDir, thumbDir), flipped
+// to face model-forward when needed; every missing bone just skips its part.
+func (m *armMeasure) measurePalmAndFingers(d *characterData, side int, invParent [4]float32, inwardParent [3]float32, parentQ [4]float32) {
+	prefix := "left"
+	if side == 1 {
+		prefix = "right"
+	}
+	handIdx, okH := d.Humanoid[prefix+"Hand"]
+	midIdx, okM := d.Humanoid[prefix+"MiddleProximal"]
+	thumbIdx, okT := d.Humanoid[prefix+"ThumbMetacarpal"]
+	if !okT {
+		thumbIdx, okT = d.Humanoid[prefix+"ThumbProximal"]
+	}
+	if !okH || !okM || !okT {
+		return
+	}
+	handPos, _ := restWorldOf(d, handIdx)
+	midPos, _ := restWorldOf(d, midIdx)
+	thumbPos, _ := restWorldOf(d, thumbIdx)
+	fDir := normalizeOr(sub3(midPos, handPos), [3]float32{0, -1, 0})
+	tDir := normalizeOr(sub3(thumbPos, handPos), [3]float32{sideSignX(side), 0, 0})
+	palmN := normalizeOr(cross3(fDir, tDir), [3]float32{0, 0, 1})
+	fwdWorld := quatRotateVec(parentQ, m.forwardParent)
+	if dot3(palmN, fwdWorld) < 0 {
+		palmN = scale3(palmN, -1)
+	}
+	// Signed twist in parent (upper-arm) space.
+	palmNParent := normalizeOr(quatRotateVec(invParent, palmN), palmN)
+	axis := normalizeOr(m.desiredParent, [3]float32{0, -1, 0})
+	ang := float32(math.Atan2(float64(dot3(cross3(palmNParent, inwardParent), axis)), float64(dot3(palmNParent, inwardParent))))
+	if ang > idlePalmTwistMax {
+		ang = idlePalmTwistMax
+	} else if ang < -idlePalmTwistMax {
+		ang = -idlePalmTwistMax
+	}
+	m.palmTwist = ang * idlePalmTwistFrac
+
+	// Finger curl axes, one per finger bone, measured in each bone's
+	// parent space so the offset can be premultiplied like the arm offsets.
+	type fingerSpec struct {
+		name string
+		next string
+		amt  float32
+	}
+	specs := []fingerSpec{
+		{prefix + "ThumbMetacarpal", prefix + "ThumbProximal", idleThumbCurl * 0.7},
+		{prefix + "ThumbProximal", prefix + "ThumbDistal", idleThumbCurl},
+		{prefix + "ThumbDistal", "", idleThumbCurl * 0.8},
+	}
+	for fi, fname := range []string{"Index", "Middle", "Ring", "Little"} {
+		specs = append(specs,
+			fingerSpec{prefix + fname + "Proximal", prefix + fname + "Intermediate", idleFingerCurlProx},
+			fingerSpec{prefix + fname + "Intermediate", prefix + fname + "Distal", idleFingerCurlMid},
+			fingerSpec{prefix + fname + "Distal", "", idleFingerCurlDist})
+		_ = fi
+	}
+	for _, sp := range specs {
+		bone, ok := d.Humanoid[sp.name]
+		if !ok || bone < 0 || bone >= len(d.Nodes) || bone >= len(d.Parents) {
+			continue
+		}
+		parent := int(d.Parents[bone])
+		if parent < 0 || parent >= len(d.Nodes) {
+			continue
+		}
+		bonePos, _ := restWorldOf(d, bone)
+		parentPos, parentQ := restWorldOf(d, parent)
+		dirWorld := sub3(bonePos, parentPos)
+		if sp.next != "" {
+			if nextIdx, okN := d.Humanoid[sp.next]; okN && nextIdx >= 0 && nextIdx < len(d.Nodes) {
+				nextPos, _ := restWorldOf(d, nextIdx)
+				dirWorld = sub3(nextPos, bonePos)
+			}
+		}
+		if dot3(dirWorld, dirWorld) < 1e-12 {
+			continue
+		}
+		invPQ := quatInverseNorm(parentQ)
+		dirParent := normalizeOr(quatRotateVec(invPQ, dirWorld), [3]float32{0, -1, 0})
+		palmParent := quatRotateVec(invPQ, palmN)
+		axis := normalizeOr(cross3(dirParent, scale3(palmParent, -1)), [3]float32{1, 0, 0})
+		if m.fingerCount >= len(m.fingers) {
+			break
+		}
+		m.fingers[m.fingerCount] = fingerMeasure{
+			bone:  bone,
+			axis:  axis,
+			amt:   sp.amt,
+			phase: float32(m.fingerCount)*0.7 + float32(side)*1.3,
+		}
+		m.fingerCount++
+	}
+}
+
+func sideSignX(side int) float32 {
+	if side == 0 {
+		return 1
+	}
+	return -1
 }
 
 func (p *proceduralIdle) ensureInit(d *characterData) {
@@ -595,6 +732,9 @@ func (p *proceduralIdle) apply(dt float32, d *characterData, stillness float32, 
 			target = add3(target, relax)
 			target = add3(target, scale3(m.forwardParent, swayAngle))
 			target = add3(target, scale3(m.forwardParent, m.side*(shoulderRise*0.8+shoulderRollAmt*idleShoulderRoll)*armScale))
+			// Palm orientation: twist around the arm's own axis from the
+			// model's forward-facing rest palm toward the thigh.
+			target = add3(target, scale3(curDir, m.palmTwist*armScale))
 		}
 		for axis := 0; axis < 3; axis++ {
 			p.armPos[side][axis], p.armVel[side][axis] = springStep(p.armPos[side][axis], p.armVel[side][axis], target[axis], dt, idleArmSpringK, idleArmSpringZeta)
@@ -609,15 +749,33 @@ func (p *proceduralIdle) apply(dt float32, d *characterData, stillness float32, 
 			follow := quatRotateVec(quatInverseNorm(d.Local[m.upper].Rotation), frame.upperArm[side])
 			ftarget = add3(ftarget, scale3(follow, 0.45))
 			ftarget = add3(ftarget, scale3(m.forwardFore, breathVal*0.004*armScale))
+			// Relaxed elbow bend: forearm settles slightly forward instead
+			// of locking perfectly straight along the upper arm.
+			ftarget = add3(ftarget, scale3(m.bendAxis, m.bendAmt*armScale))
 		}
 		ftarget = clampRotVec(ftarget, idleForearmMaxRad+idleForearmSwayRad)
 		for axis := 0; axis < 3; axis++ {
 			p.forePos[side][axis], p.foreVel[side][axis] = springStep(p.forePos[side][axis], p.foreVel[side][axis], ftarget[axis], dt, idleForeSpringK, idleForeSpringZeta)
 		}
 		frame.lowerArm[side] = p.forePos[side]
+
+		// Relaxed finger curl: static bend per bone with a breath-coupled
+		// micro variation so the hands never look frozen either.
+		if m.ok {
+			for i := 0; i < m.fingerCount; i++ {
+				fm := m.fingers[i]
+				amt := fm.amt * armScale * (1 + 0.10*float32(math.Sin(float64(p.t*0.8+fm.phase))))
+				frame.fingers[side][i] = scale3(fm.axis, amt)
+			}
+		}
 	}
 
 	applyProceduralFrame(d, frame)
+	for side := 0; side < 2; side++ {
+		for i := 0; i < p.arms[side].fingerCount; i++ {
+			applyBoneRotVecIdx(d, p.arms[side].fingers[i].bone, frame.fingers[side][i])
+		}
+	}
 	return frame
 }
 
@@ -642,6 +800,16 @@ func applyBoneRotVec(d *characterData, bone string, v [3]float32) {
 	}
 	node, ok := d.Humanoid[bone]
 	if !ok || node < 0 || node >= len(d.Local) {
+		return
+	}
+	q := quatFromRotVec(v)
+	d.Local[node].Rotation = normalizeQuat(mulQuat(q, d.Local[node].Rotation))
+}
+
+// applyBoneRotVecIdx is applyBoneRotVec for an already-resolved node index
+// (finger bones, measured once at init).
+func applyBoneRotVecIdx(d *characterData, node int, v [3]float32) {
+	if dot3(v, v) < 1e-12 || node < 0 || node >= len(d.Local) {
 		return
 	}
 	q := quatFromRotVec(v)
