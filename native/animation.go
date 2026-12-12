@@ -258,6 +258,34 @@ func (r *renderer) poseCharacter(dt float32) {
 			d.Local[i] = d.Nodes[i].Rest
 		}
 	}
+	// Procedural idle layer: breathing, weight shift, arm life and the
+	// occasional posture/head event, multiplied onto the clip pose just
+	// sampled above (idle.go). It runs before the companion overlays so
+	// gaze/emotion head offsets still compose on top, and its amplitude is
+	// damped while the walk clip owns the body.
+	if r.idleProc == nil {
+		r.idleProc = newProceduralIdle(idleProceduralFallback)
+	}
+	stillness := float32(1)
+	thinking := false
+	if r.body != nil {
+		switch r.body.AnimationState() {
+		case "walk", "run":
+			stillness = idleWalkStillness
+		case "jump", "fall", "carried":
+			stillness = idleAirStillness
+		case "land":
+			stillness = 0.6
+		}
+	}
+	if r.companion != nil && r.companion.phase == "thinking" {
+		thinking = true
+	}
+	if r.autopilot != nil && r.autopilot.state == bRest {
+		// Resting on her own reads like thinking: occasional glances down.
+		thinking = true
+	}
+	r.idleProc.apply(dt, d, stillness, thinking)
 	if r.companion != nil {
 		// Emotions, lip sync and the status head beat are overlays on the
 		// skeletal pose, so they resolve after the clip and before the joint

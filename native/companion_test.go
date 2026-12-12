@@ -320,6 +320,65 @@ func TestCompanionGazeEasesAndClamps(t *testing.T) {
 	}
 }
 
+func TestTrackGazeSaccadeSpringSettlesFast(t *testing.T) {
+	c := newCompanionState(nil)
+	// A large shift must arrive quickly (most of the way within ~0.5 s),
+	// settle inside the look-at limit, and stay there.
+	c.trackGaze(0.6, -0.6, 1.0/60.0)
+	for i := 0; i < 30; i++ {
+		c.trackGaze(0.6, -0.6, 1.0/60.0)
+		if c.gazePitch > 0.6 || c.gazeYaw < -0.6 {
+			t.Fatalf("gaze overshot the look-at limit: %v/%v", c.gazePitch, c.gazeYaw)
+		}
+	}
+	if c.gazePitch < 0.55 || c.gazeYaw > -0.55 {
+		t.Fatalf("gaze = %v/%v after 0.5 s, want a fast saccade arrival near 0.6/-0.6", c.gazePitch, c.gazeYaw)
+	}
+	for i := 0; i < 120; i++ {
+		c.trackGaze(0.6, -0.6, 1.0/60.0)
+	}
+	if math.Abs(float64(c.gazePitch-0.6)) > 0.005 || math.Abs(float64(c.gazeYaw+0.6)) > 0.005 {
+		t.Fatalf("gaze did not settle: %v/%v", c.gazePitch, c.gazeYaw)
+	}
+	// A hitch (large dt) must not destabilise the spring.
+	c.trackGaze(0, 0, 0.25)
+	if math.IsNaN(float64(c.gazePitch)) || math.IsInf(float64(c.gazePitch), 0) {
+		t.Fatalf("gaze blew up on a large dt: %v", c.gazePitch)
+	}
+}
+
+func TestTrackGazeThinkingAversion(t *testing.T) {
+	c := newCompanionState(nil)
+	c.SetPhase("thinking")
+	c.aversionDue = 0.01 // fire on the next frame
+	peakPitch, peakYaw := float32(0), float32(0)
+	for i := 0; i < 120; i++ { // 2 s of thinking with a level target
+		c.trackGaze(0, 0, 1.0/60.0)
+		if c.gazePitch > peakPitch {
+			peakPitch = c.gazePitch
+		}
+		if c.gazeYaw < peakYaw {
+			peakYaw = c.gazeYaw
+		}
+	}
+	// The aversion looks down and aside: pitch rises, yaw goes negative,
+	// both through the spring so neither is a snap (peak is bounded).
+	if peakPitch < 0.05 {
+		t.Fatalf("thinking gaze pitch peaked at %v, want a look-down aversion", peakPitch)
+	}
+	if peakYaw > -0.02 {
+		t.Fatalf("thinking gaze yaw peaked at %v, want a side aversion", peakYaw)
+	}
+	// Once the phase leaves thinking the gaze returns through the spring.
+	c.SetPhase("idle")
+	for i := 0; i < 180; i++ {
+		c.trackGaze(0, 0, 1.0/60.0)
+	}
+	if math.Abs(float64(c.gazePitch)) > 0.01 || math.Abs(float64(c.gazeYaw)) > 0.01 {
+		t.Fatalf("gaze did not return after thinking: %v/%v", c.gazePitch, c.gazeYaw)
+	}
+}
+
 func TestPositivePitchLooksDown(t *testing.T) {
 	// The gaze sign convention: a positive pitch must rotate the face's
 	// forward (+Z) vector downward, which is what gazeTarget asks for when the

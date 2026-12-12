@@ -207,9 +207,16 @@ type companionState struct {
 	dizzy       float32 // 0..1, decays after the drop
 	wobblePhase float32
 
-	// Gaze toward the viewer, eased and clamped like a look-at rig.
-	gazePitch float32
-	gazeYaw   float32
+	// Gaze toward the viewer, driven through a saccade spring and clamped
+	// like a look-at rig. While "thinking" a brief look-down/side aversion
+	// is layered onto the target every so often (see trackGaze).
+	gazePitch   float32
+	gazeYaw     float32
+	gazeVelP    float32
+	gazeVelY    float32
+	gazeRng     uint32
+	aversionAt  float32 // seconds left in the current aversion, 0 = none
+	aversionDue float32 // seconds until the next aversion while thinking
 
 	// diagnostics
 	lastEvent string
@@ -290,12 +297,10 @@ func (c *companionState) update(dt float32) {
 
 // springHead advances one critically-ish damped spring step and returns the
 // new value and velocity. The slight underdamping gives a small overshoot.
+// The integration itself lives in springStep (idle.go) so every spring in
+// the character shares one substepped integrator.
 func springHead(now, vel, target, dt float32) (float32, float32) {
-	const k = 90.0
-	damping := float32(2 * math.Sqrt(k) * 0.85)
-	acc := (target-now)*k - vel*damping
-	vel += acc * dt
-	return now + vel*dt, vel
+	return springStep(now, vel, target, dt, 90.0, 0.85)
 }
 
 // handleEvent applies one decoded hub notification.
@@ -455,14 +460,16 @@ func (c *companionState) SetLipSync(text string, duration float32) {
 func (c *companionState) addTTSChunk(f ttsFrame) {
 	if f.Duration > 0 {
 		live := false
-		if c.lip.active {
+		if c.lip.acceptsLive() {
 			// chat.response is published when the sentence starts and the PCM
 			// is published while it plays, so the common case is a chunk that
 			// belongs to the sentence already on screen. Measured loudness is
 			// folded in as it arrives instead of being filed away for the next
-			// sentence.
+			// sentence. Conversion goes through the syncer's carrying
+			// converter so a chunk that is not a whole number of 40 ms
+			// windows does not drift the envelope behind playback.
 			first := c.lip.awaitingEnergy
-			live = c.lip.appendLive(float32(f.Duration), pcmEnergyWindows(f.PCM, f.SampleRate))
+			live = c.lip.appendLive(float32(f.Duration), c.lip.pcmWindows(f.PCM, f.SampleRate))
 			if live && first && c.logEvents {
 				fmt.Printf("[LIP] measured sentence dur=%.2fs windows=%d\n", f.Duration, len(c.lip.windows))
 			}
@@ -474,7 +481,9 @@ func (c *companionState) addTTSChunk(f ttsFrame) {
 		}
 	}
 	if f.Done {
-		// End of the turn: stop the mouth even if the sentence clock runs long.
+		// End of the turn: flush the live envelope's partial tail window,
+		// then stop the mouth even if the sentence clock runs long.
+		c.lip.finishLive()
 		c.lip.stop()
 		c.viseme, c.mouthOpen = "", 0
 	}
@@ -584,16 +593,65 @@ func (c *companionState) onDropped() {
 	c.emo.set("relaxed", 0.5)
 }
 
+// Gaze saccade spring: stiffness 64 (omega 8 rad/s — most of a large gaze
+// shift lands in ~200 ms) at zeta 0.92, so a saccade arrives fast and
+// settles with at most a whisper of overshoot instead of the old constant-
+// rate exponential glide, which read as a slow pan at every distance.
+const (
+	gazeSpringK    = 64.0
+	gazeSpringZeta = 0.92
+	// Thinking aversion: every ~10-18 s of "thinking" she looks down and
+	// aside for 1.4-2.2 s. The offsets are added to the target here and
+	// still pass through the spring and the look-at clamp, so the aversion
+	// is a smooth glance away and back, never a snap.
+	gazeAversionDownRad = 0.16
+	gazeAversionSideRad = 0.12
+)
+
 // trackGaze eases the head toward the viewer. pitch is positive looking down
 // and yaw positive toward +X, both clamped to lookAtLimit like the reference
-// look-at rig, so an extreme head pose never snaps the neck.
+// look-at rig, so an extreme head pose never snaps the neck. The target is
+// chased with a second-order spring (fast move, damped settle) rather than
+// a plain exponential.
 func (c *companionState) trackGaze(pitch, yaw, dt float32) {
 	const lookAtLimit = 0.6 // ~35 degrees
+	if dt < 0 {
+		dt = 0
+	}
+	// Thinking aversion timers run only while thinking; outside it the
+	// aversion simply expires through the spring.
+	if c.phase == "thinking" && dt > 0 {
+		if c.aversionAt > 0 {
+			c.aversionAt -= dt
+			if c.aversionAt > 0 {
+				pitch += gazeAversionDownRad
+				yaw -= gazeAversionSideRad
+			}
+		} else {
+			c.aversionDue -= dt
+			if c.aversionDue <= 0 {
+				if c.gazeRng == 0 {
+					c.gazeRng = 0x27d4eb2f
+				}
+				c.gazeRng ^= c.gazeRng << 13
+				c.gazeRng ^= c.gazeRng >> 17
+				c.gazeRng ^= c.gazeRng << 5
+				r := float32(c.gazeRng&0xFFFFFF) / float32(0x1000000)
+				c.aversionAt = 1.4 + 0.8*r
+				c.aversionDue = 10 + 8*r
+				pitch += gazeAversionDownRad
+				yaw -= gazeAversionSideRad
+			}
+		}
+	}
 	pitch = max32(-lookAtLimit, min32(lookAtLimit, pitch))
 	yaw = max32(-lookAtLimit, min32(lookAtLimit, yaw))
-	k := 1 - float32(math.Exp(-8*float64(dt)))
-	c.gazePitch += (pitch - c.gazePitch) * k
-	c.gazeYaw += (yaw - c.gazeYaw) * k
+	c.gazePitch, c.gazeVelP = springStep(c.gazePitch, c.gazeVelP, pitch, dt, gazeSpringK, gazeSpringZeta)
+	c.gazeYaw, c.gazeVelY = springStep(c.gazeYaw, c.gazeVelY, yaw, dt, gazeSpringK, gazeSpringZeta)
+	// Zeta 0.92 overshoots by <1%, but the look-at limit is a hard rig
+	// limit: keep the settled value inside it even mid-overshoot.
+	c.gazePitch = max32(-lookAtLimit, min32(lookAtLimit, c.gazePitch))
+	c.gazeYaw = max32(-lookAtLimit, min32(lookAtLimit, c.gazeYaw))
 }
 
 // onLanded reacts to a hard landing with a startled face and a short nod.

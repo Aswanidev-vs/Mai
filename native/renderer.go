@@ -118,6 +118,7 @@ type renderer struct {
 	blendFrom []nodeTRS
 	blink     *blinkState
 	actions   []playbackState
+	idleProc  *proceduralIdle // additive breathing/sway/arm-life layer (idle.go)
 
 	// Desktop physics (Phase 6).
 	body      *Body
@@ -160,6 +161,7 @@ func newRenderer(opts rendererOptions) (*renderer, error) {
 		presentFrame: opts.present, charData: opts.character,
 		samples:    opts.samples,
 		blink:      newBlinkState(uint32(time.Now().UnixNano())),
+		idleProc:   newProceduralIdle(uint32(time.Now().UnixNano()) ^ 0x51ab3d9e),
 		clearColor: [4]float32{0.09, 0.09, 0.13, 1.0},
 		events:     make(chan interactionEvent, 16),
 	}
