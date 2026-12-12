@@ -126,6 +126,93 @@ func (d *decoder) step(x []float32, pos int) []float32 {
 	return x
 }
 
+// prefill runs the whole prompt (x is [rows, textHidden] embeddings, replaced
+// in place by final hidden states) and fills the KV cache at positions
+// 0..rows-1. Projections are batched over all positions so each layer's
+// weights are read once per prefill instead of once per token.
+func (d *decoder) prefill(x []float32, rows int) {
+	w := d.w
+	scale := float32(1.0 / math.Sqrt(textHeadDim))
+	h := make([]float32, rows*textHidden)
+	q := make([]float32, rows*textHeads*textHeadDim)
+	k := make([]float32, rows*textKVHeads*textHeadDim)
+	v := make([]float32, rows*textKVHeads*textHeadDim)
+	attn := make([]float32, rows*textHeads*textHeadDim)
+	proj := make([]float32, rows*textHidden)
+	gate := make([]float32, rows*textFFN)
+	up := make([]float32, rows*textFFN)
+
+	for li := range w.dec {
+		L := &w.dec[li]
+		copy(h, x)
+		rmsNormRows(h, rows, textHidden, L.inLnW, rmsEps)
+		matMulRows(L.qW, h, q, rows, textHeads*textHeadDim, textHidden)
+		matMulRows(L.kW, h, k, rows, textKVHeads*textHeadDim, textHidden)
+		matMulRows(L.vW, h, v, rows, textKVHeads*textHeadDim, textHidden)
+		parallel(rows, func(t int) {
+			for hd := 0; hd < textHeads; hd++ {
+				rhs := q[(t*textHeads+hd)*textHeadDim:]
+				rmsNorm(rhs[:textHeadDim], L.qNormW, rmsEps)
+				applyRope(rhs[:textHeadDim], t)
+			}
+			for hd := 0; hd < textKVHeads; hd++ {
+				rhs := k[(t*textKVHeads+hd)*textHeadDim:]
+				rmsNorm(rhs[:textHeadDim], L.kNormW, rmsEps)
+				applyRope(rhs[:textHeadDim], t)
+			}
+			kc, vc := d.cache(li, t)
+			copy(kc, k[t*textKVHeads*textHeadDim:(t+1)*textKVHeads*textHeadDim])
+			copy(vc, v[t*textKVHeads*textHeadDim:(t+1)*textKVHeads*textHeadDim])
+		})
+		parallel(rows, func(t int) {
+			scores := make([]float32, t+1)
+			for hd := 0; hd < textHeads; hd++ {
+				kvh := hd / (textHeads / textKVHeads)
+				qh := q[(t*textHeads+hd)*textHeadDim:]
+				for s := 0; s <= t; s++ {
+					kt, _ := d.cache(li, s)
+					kr := kt[kvh*textHeadDim:]
+					var dot float32
+					for i := 0; i < textHeadDim; i++ {
+						dot += qh[i] * kr[i]
+					}
+					scores[s] = dot * scale
+				}
+				softmaxInPlace(scores)
+				oh := attn[(t*textHeads+hd)*textHeadDim:]
+				for i := 0; i < textHeadDim; i++ {
+					oh[i] = 0
+				}
+				for s := 0; s <= t; s++ {
+					_, vt := d.cache(li, s)
+					vr := vt[kvh*textHeadDim:]
+					wgt := scores[s]
+					for i := 0; i < textHeadDim; i++ {
+						oh[i] += wgt * vr[i]
+					}
+				}
+			}
+		})
+		matMulRows(L.oW, attn, proj, rows, textHidden, textHeads*textHeadDim)
+		for i := range x {
+			x[i] += proj[i]
+		}
+
+		copy(h, x)
+		rmsNormRows(h, rows, textHidden, L.postLnW, rmsEps)
+		matMulRows(L.gateW, h, gate, rows, textFFN, textHidden)
+		matMulRows(L.upW, h, up, rows, textFFN, textHidden)
+		for i := range gate {
+			gate[i] = silu(gate[i]) * up[i]
+		}
+		matMulRows(L.downW, gate, proj, rows, textHidden, textFFN)
+		for i := range x {
+			x[i] += proj[i]
+		}
+	}
+	rmsNormRows(x, rows, textHidden, w.normW, rmsEps)
+}
+
 // argmaxLogits returns argmax over vocab of embed @ x (tied lm_head).
 func argmaxLogits(embed, x []float32) int {
 	workers := runtime.GOMAXPROCS(0)

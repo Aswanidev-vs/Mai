@@ -397,9 +397,38 @@ func main() {
 	var recognizer *sherpa.OnlineRecognizer
 	var offlineRecognizer *sherpa.OfflineRecognizer
 	var kittenEngine *kittenasr.Pure
+	var fallbackKitten *kittenasr.Pure
 	var asrStream *sherpa.OnlineStream
 	// Dual-mode fallback
 	var fallbackOfflineRecognizer *sherpa.OfflineRecognizer
+
+	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
+	// both the primary "kitten" model and the dual-mode fallback).
+	loadKittenEngine := func() (*kittenasr.Pure, error) {
+		weightsName := cfg.ASR.Kitten.Weights
+		if weightsName == "" {
+			weightsName = "quantized.safetensors"
+		}
+		tokDir := ""
+		if cfg.ASR.Kitten.Tokenizer != "" {
+			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
+		}
+		// Kitten's scaffold wants a full language name; accept the short
+		// codes used by the other ASR configs ("en").
+		lang := cfg.ASR.Kitten.Language
+		switch strings.ToLower(lang) {
+		case "en":
+			lang = "English"
+		case "auto", "": // auto-detect
+			lang = ""
+		}
+		return kittenasr.LoadPure(kittenasr.PureConfig{
+			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
+			TokenizerDir: tokDir,
+			Language:     lang,
+			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
+		})
+	}
 
 	switch cfg.ASR.ActiveModel {
 	case "qwen3":
@@ -424,29 +453,7 @@ func main() {
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
 
 	case "kitten":
-		weightsName := cfg.ASR.Kitten.Weights
-		if weightsName == "" {
-			weightsName = "quantized.safetensors"
-		}
-		tokDir := ""
-		if cfg.ASR.Kitten.Tokenizer != "" {
-			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
-		}
-		// Kitten's scaffold wants a full language name; accept the short
-		// codes used by the other ASR configs ("en").
-		lang := cfg.ASR.Kitten.Language
-		switch strings.ToLower(lang) {
-		case "en":
-			lang = "English"
-		case "auto", "": // auto-detect
-			lang = ""
-		}
-		eng, err := kittenasr.LoadPure(kittenasr.PureConfig{
-			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
-			TokenizerDir: tokDir,
-			Language:     lang,
-			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
-		})
+		eng, err := loadKittenEngine()
 		if err != nil {
 			log.Fatalf("[ASR] Failed to load Kitten recognizer: %v", err)
 		}
@@ -577,6 +584,14 @@ func main() {
 			fbConfig.ModelConfig.Provider = cfg.ASR.Provider
 			fbConfig.DecodingMethod = "greedy_search"
 			fallbackOfflineRecognizer = sherpa.NewOfflineRecognizer(&fbConfig)
+		case "kitten":
+			eng, err := loadKittenEngine()
+			if err != nil {
+				log.Printf("[ASR] Dual-mode Kitten fallback failed to load: %v", err)
+			} else {
+				fallbackKitten = eng
+				log.Println("[ASR] Dual-mode fallback ready: kitten")
+			}
 		}
 		if fallbackOfflineRecognizer != nil {
 			defer sherpa.DeleteOfflineRecognizer(fallbackOfflineRecognizer)
@@ -617,6 +632,15 @@ func main() {
 		offlineRecognizer.Decode(offlineStream)
 		result := offlineStream.GetResult()
 		if result != nil {
+			// Dual-mode: if the primary model tagged this utterance with a
+			// fallback language, re-decode it with the Kitten fallback.
+			if fallbackKitten != nil && cfg.ASR.DualMode.Enabled &&
+				langInList(result.Lang, cfg.ASR.DualMode.FallbackLanguages) {
+				if text, err := fallbackKitten.Transcribe(samples); err == nil && text != "" {
+					log.Printf("[ASR] Dual-mode: lang %q routed to Kitten fallback", result.Lang)
+					return text
+				}
+			}
 			return result.Text
 		}
 		return ""
@@ -2743,6 +2767,22 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 	}
 
 	return result.Response, nil
+}
+
+// langInList reports whether a recognizer language tag ("en", "en-US",
+// "ml", ...) matches any entry in list (entries compared case-insensitively
+// on the primary subtag).
+func langInList(lang string, list []string) bool {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if i := strings.IndexAny(lang, "-_"); i > 0 {
+		lang = lang[:i]
+	}
+	for _, l := range list {
+		if lang == strings.ToLower(strings.TrimSpace(l)) && lang != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // join concatenates directory and filename with forward slash.

@@ -3,6 +3,7 @@ package kittenasr
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -111,16 +112,12 @@ func (p *Pure) Transcribe(samples []float32) (string, error) {
 
 // TranscribeEnriched recognizes one utterance and returns the enriched
 // transcript (inline tags kept, language scaffold removed). Audio longer
-// than 30 s is split into 30 s chunks and the results joined with a space.
+// than 30 s is split at quiet points near each 30 s boundary (like kittenml)
+// and the results joined with a space.
 func (p *Pure) TranscribeEnriched(samples []float32) (string, error) {
-	const maxSamples = 480000 // 30 s at 16 kHz
-	if len(samples) <= maxSamples {
-		return p.transcribeChunk(samples)
-	}
 	var parts []string
-	for off := 0; off < len(samples); off += maxSamples {
-		end := minInt(off+maxSamples, len(samples))
-		text, err := p.transcribeChunk(samples[off:end])
+	for _, chunk := range splitLongAudio(samples) {
+		text, err := p.transcribeChunk(chunk)
 		if err != nil {
 			return "", err
 		}
@@ -129,6 +126,39 @@ func (p *Pure) TranscribeEnriched(samples []float32) (string, error) {
 		}
 	}
 	return strings.Join(parts, " "), nil
+}
+
+// splitLongAudio splits audio into <=30 s chunks at the quietest 200 ms
+// window within the 5 s before each 30 s boundary, so cuts land in pauses
+// rather than mid-word.
+func splitLongAudio(samples []float32) [][]float32 {
+	const maxChunk = 480000 // 30 s at 16 kHz
+	if len(samples) <= maxChunk {
+		return [][]float32{samples}
+	}
+	const frame = 160 // 10 ms
+	nFrames := len(samples) / frame
+	energy := make([]float64, nFrames+1)
+	for i := 0; i < nFrames; i++ {
+		var s float64
+		for _, v := range samples[i*frame : (i+1)*frame] {
+			s += float64(v) * float64(v)
+		}
+		energy[i+1] = energy[i] + s
+	}
+	const win = 20 // 200 ms
+	target := maxChunk / frame
+	lo := maxInt(1, target-500)
+	hi := minInt(nFrames-win, target)
+	best, bestE := target, math.Inf(1)
+	for f := lo; f <= hi; f++ {
+		if e := energy[f+win] - energy[f]; e < bestE {
+			bestE, best = e, f
+		}
+	}
+	split := minInt(maxInt(best*frame, 1), len(samples)-1)
+	out := splitLongAudio(samples[:split])
+	return append(out, splitLongAudio(samples[split:])...)
 }
 
 func (p *Pure) transcribeChunk(samples []float32) (string, error) {
@@ -158,17 +188,19 @@ func (p *Pure) transcribeChunk(samples []float32) (string, error) {
 
 	dec := newDecoder(p.w, len(prompt)+p.maxNewTokens+1)
 	emb := make([]float32, textHidden)
+	embs := make([]float32, len(prompt)*textHidden)
 	audioRow := 0
-	var hidden []float32
 	for pos, tokID := range prompt {
+		row := embs[pos*textHidden : (pos+1)*textHidden]
 		if tokID == p.ids.audioPad {
-			copy(emb, audio[audioRow*audioOutDim:(audioRow+1)*audioOutDim])
+			copy(row, audio[audioRow*audioOutDim:(audioRow+1)*audioOutDim])
 			audioRow++
 		} else {
-			copy(emb, p.w.embed[tokID*textHidden:(tokID+1)*textHidden])
+			copy(row, p.w.embed[tokID*textHidden:(tokID+1)*textHidden])
 		}
-		hidden = dec.step(emb, pos)
 	}
+	dec.prefill(embs, len(prompt))
+	hidden := embs[(len(prompt)-1)*textHidden:]
 	next := argmaxLogits(p.w.embed, hidden)
 	var generated []int
 	for len(generated) < p.maxNewTokens {

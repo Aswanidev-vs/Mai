@@ -107,7 +107,7 @@ asr:
   # Dual-model: use a secondary offline model for unsupported languages
   dual_mode:
     enabled: false
-    fallback_model: "omnilingual"  # "qwen3" | "omnilingual"
+    fallback_model: "omnilingual"  # "qwen3" | "kitten" | "omnilingual"
     fallback_languages: ["ml"]     # Languages that trigger fallback (e.g. "ml" = Malayalam)
 
   # Qwen3-ASR (offline, LLM-based, 30+ languages)

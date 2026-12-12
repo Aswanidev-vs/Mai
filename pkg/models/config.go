@@ -76,7 +76,7 @@ type Config struct {
 		// Dual-model: use a secondary offline model for unsupported languages
 		DualMode struct {
 			Enabled           bool     `yaml:"enabled"`
-			FallbackModel     string   `yaml:"fallback_model"`     // "qwen3" | "omnilingual"
+			FallbackModel     string   `yaml:"fallback_model"`     // "qwen3" | "kitten" | "omnilingual"
 			FallbackLanguages []string `yaml:"fallback_languages"` // e.g. ["ml"] for Malayalam
 		} `yaml:"dual_mode"`
 

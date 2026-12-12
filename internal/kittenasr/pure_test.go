@@ -73,6 +73,36 @@ func TestPureTranscribesEnglish(t *testing.T) {
 	}
 }
 
+// TestSplitLongAudioQuietPoint: loud audio with a silence gap at 29-31 s
+// must split inside the gap, with every chunk <= 30 s.
+func TestSplitLongAudioQuietPoint(t *testing.T) {
+	samples := make([]float32, 35*16000)
+	for i := range samples {
+		if i >= 29*16000 && i < 31*16000 {
+			continue // silence gap
+		}
+		samples[i] = 0.5
+	}
+	chunks := splitLongAudio(samples)
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(chunks))
+	}
+	total := 0
+	for _, c := range chunks {
+		if len(c) > 480000 {
+			t.Fatalf("chunk too long: %d samples", len(c))
+		}
+		total += len(c)
+	}
+	if total != len(samples) {
+		t.Fatalf("chunks cover %d samples, want %d", total, len(samples))
+	}
+	splitAt := len(chunks[0])
+	if splitAt < 29*16000 || splitAt > 31*16000 {
+		t.Fatalf("split at %d (%.2fs), want inside 29-31s gap", splitAt, float64(splitAt)/16000)
+	}
+}
+
 func absMaxOf(x []float32) float32 { return absMax(x) }
 
 func meanAbsDiff(a, b []float32) float64 {

@@ -131,6 +131,13 @@ func rmsNorm(x, weight []float32, eps float32) {
 	}
 }
 
+// rmsNormRows applies RMSNorm (weight may be nil) to each row in place.
+func rmsNormRows(x []float32, rows, cols int, weight []float32, eps float32) {
+	parallel(rows, func(t int) {
+		rmsNorm(x[t*cols:(t+1)*cols], weight, eps)
+	})
+}
+
 func gelu(x float32) float32 {
 	return 0.5 * x * (1 + float32(math.Erf(float64(x)/math.Sqrt2)))
 }

@@ -2,40 +2,47 @@ package kittenasr
 
 import "math"
 
-// conv2dK3S2P1 applies a 3x3 stride-2 pad-1 convolution.
+// conv2dK3S2P1 applies a 3x3 stride-2 pad-1 convolution via im2col + GEMM.
 // in is [cin, h, w] channel-major; weight is [cout, cin, 3, 3]; bias [cout].
 // Output is [cout, oh, ow] with oh=(h+1)/2, ow=(w+1)/2 (integer division).
+// im2col keeps each weight read once per chunk instead of once per output
+// position (the direct form was 50% of total CPU in profiling).
 func conv2dK3S2P1(in []float32, cin, h, w int, weight, bias []float32, cout int) []float32 {
 	oh := (h + 1) / 2
 	ow := (w + 1) / 2
-	out := make([]float32, cout*oh*ow)
-	parallel(cout*oh, func(idx int) {
-		oc, oy := idx/oh, idx%oh
-		iy := oy*2 - 1
-		dst := out[idx*ow : (idx+1)*ow]
-		for ox := 0; ox < ow; ox++ {
-			ix := ox*2 - 1
-			sum := bias[oc]
-			for ic := 0; ic < cin; ic++ {
-				inBase := ic * h * w
-				wBase := (oc*cin + ic) * 9
-				for kh := 0; kh < 3; kh++ {
-					yy := iy + kh
-					if yy < 0 || yy >= h {
-						continue
-					}
-					row := inBase + yy*w
-					wr := wBase + kh*3
-					for kw := 0; kw < 3; kw++ {
-						xx := ix + kw
-						if xx < 0 || xx >= w {
-							continue
-						}
-						sum += in[row+xx] * weight[wr+kw]
+	positions := oh * ow
+	colDim := cin * 9
+	cols := make([]float32, positions*colDim)
+	parallel(positions, func(p int) {
+		oy, ox := p/ow, p%ow
+		iy, ix := oy*2-1, ox*2-1
+		row := cols[p*colDim : (p+1)*colDim]
+		for ic := 0; ic < cin; ic++ {
+			inBase := ic * h * w
+			wBase := ic * 9
+			for kh := 0; kh < 3; kh++ {
+				yy := iy + kh
+				if yy < 0 || yy >= h {
+					continue
+				}
+				src := inBase + yy*w
+				dst := wBase + kh*3
+				for kw := 0; kw < 3; kw++ {
+					xx := ix + kw
+					if xx >= 0 && xx < w {
+						row[dst+kw] = in[src+xx]
 					}
 				}
 			}
-			dst[ox] = sum
+		}
+	})
+	rows := make([]float32, positions*cout)
+	matMulRows(weight, cols, rows, positions, cout, colDim)
+	addBiasRows(rows, positions, cout, bias)
+	out := make([]float32, cout*positions)
+	parallel(positions, func(p int) {
+		for oc := 0; oc < cout; oc++ {
+			out[oc*positions+p] = rows[p*cout+oc]
 		}
 	})
 	return out
