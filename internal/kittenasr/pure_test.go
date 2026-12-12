@@ -30,11 +30,12 @@ func pureBF16Path(t *testing.T) string {
 }
 
 // pureTestWeights prefers KittenML's packed INT4 build (the exact shipped
-// checkpoint) and falls back to the BF16 weights. The tokenizer files live
-// in the ONNX export directory in this repo layout.
+// checkpoint) and falls back to the BF16 weights. Tokenizer files
+// (vocab.json/merges.txt/added_tokens.json) live in kittenasr/ alongside
+// the INT4 weights.
 func pureTestWeights(t *testing.T) (weightsPath, tokDir string) {
 	t.Helper()
-	tokDir = filepath.Join(pureRoot(t), "sherpa-onnx-kitten-asr-small-enhanced-int8-2026-12-10", "tokenizer")
+	tokDir = filepath.Join(pureRoot(t), "kittenasr")
 	int4 := filepath.Join(pureRoot(t), "kittenasr", "quantized.safetensors")
 	if _, err := os.Stat(int4); err == nil {
 		return int4, tokDir
