@@ -426,3 +426,240 @@ func TestCompanionEyeGazeIsClampedAndDistributed(t *testing.T) {
 		}
 	}
 }
+
+func TestEmotionCombosUseOnlyRealPresets(t *testing.T) {
+	// mai.vrm presets are happy/angry/sad/relaxed/surprised/aa/ih/ou/ee/oh/
+	// blink*/neutral only — no emitted weight may name blush/think/lookUp.
+	real := map[string]bool{
+		"happy": true, "angry": true, "sad": true, "relaxed": true,
+		"surprised": true, "aa": true, "ih": true, "ou": true, "ee": true,
+		"oh": true, "neutral": true,
+	}
+	for name, spec := range emotionSpecs {
+		for expr := range spec.weights {
+			if !real[expr] {
+				t.Fatalf("emotion %q emits %q, which mai.vrm has no preset for", name, expr)
+			}
+		}
+	}
+	// Shock: surprised spike + aa jaw drop; intensity scales both.
+	w, _ := emotionTargets("shock", 1)
+	if absf(w["surprised"]-0.9) > 1e-6 || absf(w["aa"]-0.35) > 1e-6 {
+		t.Fatalf("shock = %v", w)
+	}
+	w, _ = emotionTargets("shock", 0.5)
+	if absf(w["aa"]-0.175) > 1e-6 {
+		t.Fatalf("shock at 0.5 intensity = %v, want aa scaled to 0.175", w)
+	}
+	// Flabbergasted: bigger jaw drop than shock.
+	w, _ = emotionTargets("flabbergasted", 1)
+	if absf(w["aa"]-0.5) > 1e-6 || absf(w["surprised"]-0.8) > 1e-6 {
+		t.Fatalf("flabbergasted = %v", w)
+	}
+	// Shy: happy ~0.3 (no blush), down/aside gaze, head tilt.
+	w, _ = emotionTargets("shy", 1)
+	if absf(w["happy"]-0.3) > 1e-6 {
+		t.Fatalf("shy weights = %v, want happy 0.3 and no blush", w)
+	}
+	pose, gaze, _ := emotionPoseTargets("shy", 1)
+	if gaze.Pitch <= 0.15 || gaze.Yaw >= -0.2 {
+		t.Fatalf("shy gaze = %+v, want down (+pitch) and aside (-yaw) aversion", gaze)
+	}
+	if pose.Roll <= 0.05 || pose.Pitch <= 0.1 {
+		t.Fatalf("shy pose = %+v, want a down head tilt with roll", pose)
+	}
+	// Intensity scales the offsets too.
+	_, gazeHalf, _ := emotionPoseTargets("shy", 0.5)
+	if absf(gazeHalf.Pitch-gaze.Pitch/2) > 1e-6 {
+		t.Fatalf("shy gaze at half intensity = %v, want %v", gazeHalf.Pitch, gaze.Pitch/2)
+	}
+	// Thinking looks up; flabbergasted recoils (negative lean).
+	_, thinkGaze, _ := emotionPoseTargets("thinking", 1)
+	if thinkGaze.Pitch >= -0.1 {
+		t.Fatalf("thinking gaze pitch = %v, want negative (look up)", thinkGaze.Pitch)
+	}
+	if _, _, lean := emotionPoseTargets("flabbergasted", 1); lean >= -0.04 {
+		t.Fatalf("flabbergasted lean = %v, want a backward recoil", lean)
+	}
+	if _, _, lean := emotionPoseTargets("frustrated", 1); lean <= 0.03 {
+		t.Fatalf("frustrated lean = %v, want a forward fold", lean)
+	}
+}
+
+func TestEmotionPoseAndGazeDecayToNeutral(t *testing.T) {
+	e := newEmotionBlend()
+	e.set("flabbergasted", 1)
+	for i := 0; i < 60; i++ { // 1 s: blend has arrived
+		e.update(1.0/60.0, false)
+	}
+	if e.current["aa"] < 0.3 || e.leanCur >= -0.03 || e.gazeCur.Pitch >= -0.02 {
+		t.Fatalf("flabbergasted not established: aa=%v lean=%v gaze=%+v",
+			e.current["aa"], e.leanCur, e.gazeCur)
+	}
+	// Past the 2.5 s hold plus the 0.8 s decay, everything is neutral again.
+	for i := 0; i < 60*4; i++ {
+		e.update(1.0/60.0, false)
+	}
+	if e.current["aa"] > 0.02 || e.current["surprised"] > 0.02 {
+		t.Fatalf("weights did not decay: aa=%v surprised=%v", e.current["aa"], e.current["surprised"])
+	}
+	if absf(e.leanCur) > 0.005 || absf(e.poseCur.Pitch) > 0.005 || absf(e.gazeCur.Pitch) > 0.005 {
+		t.Fatalf("pose/gaze/lean did not decay: pose=%+v gaze=%+v lean=%v",
+			e.poseCur, e.gazeCur, e.leanCur)
+	}
+	// Shock decays faster than flabbergasted (short hold by design).
+	e.set("shock", 1)
+	for i := 0; i < 130; i++ { // ~2.2 s total
+		e.update(1.0/60.0, false)
+	}
+	if e.current["aa"] > 0.05 {
+		t.Fatalf("shock aa = %v after 2.2 s, want the spike decayed", e.current["aa"])
+	}
+}
+
+func TestEmotionGazeOffsetsDriveSaccade(t *testing.T) {
+	// Shy: the gaze target gains a down/aside aversion through trackGaze.
+	c := newCompanionState(nil)
+	c.SetEmotion("shy", 1)
+	for i := 0; i < 120; i++ {
+		c.emo.update(1.0/60.0, false)
+	}
+	for i := 0; i < 180; i++ {
+		c.trackGaze(0, 0, 1.0/60.0)
+	}
+	if c.gazePitch < 0.08 || c.gazeYaw > -0.1 {
+		t.Fatalf("shy gaze = pitch %v yaw %v, want down/aside", c.gazePitch, c.gazeYaw)
+	}
+	// Thinking: baseline gaze looks up (phase is idle, so the periodic
+	// thinking down-aversion is not what moves this).
+	c2 := newCompanionState(nil)
+	c2.SetEmotion("thinking", 1)
+	for i := 0; i < 180; i++ {
+		c2.emo.update(1.0/60.0, false)
+		c2.trackGaze(0, 0, 1.0/60.0)
+	}
+	if c2.gazePitch > -0.05 {
+		t.Fatalf("thinking gaze pitch = %v, want a look-up offset", c2.gazePitch)
+	}
+}
+
+func TestLipSyncIsLastWriterForMouth(t *testing.T) {
+	c := newCompanionState(nil)
+	c.emo.set("flabbergasted", 1)
+	for i := 0; i < 120; i++ {
+		c.emo.update(1.0/60.0, false)
+	}
+	if c.emo.current["aa"] < 0.4 {
+		t.Fatalf("setup: emotion aa = %v, want the jaw drop established", c.emo.current["aa"])
+	}
+	d := &characterData{
+		Local:       []nodeTRS{{Rotation: [4]float32{0, 0, 0, 1}}},
+		Humanoid:    map[string]int{"head": 0},
+		ExprWeights: map[string]float32{},
+	}
+	c.lip.active = true
+	c.viseme, c.mouthOpen = "aa", 0.2
+	c.apply(d)
+	if got := d.ExprWeights["aa"]; absf(got-0.2) > 1e-6 {
+		t.Fatalf("speaking aa = %v, want lip-sync's 0.2 to override the emotion's %v", got, c.emo.current["aa"])
+	}
+	c.viseme, c.mouthOpen = "ih", 0.8
+	c.apply(d)
+	if d.ExprWeights["aa"] != 0 || absf(d.ExprWeights["ih"]-0.8) > 1e-6 {
+		t.Fatalf("speaking ih: aa=%v ih=%v, want lip-sync shapes only", d.ExprWeights["aa"], d.ExprWeights["ih"])
+	}
+	// Sentence over: the emotion's jaw drop stands again.
+	c.lip.active = false
+	c.viseme, c.mouthOpen = "", 0
+	c.apply(d)
+	if d.ExprWeights["aa"] < 0.4 {
+		t.Fatalf("idle aa = %v, want the emotion's jaw drop back", d.ExprWeights["aa"])
+	}
+}
+
+func TestPlayActionQueuesPhysicalActions(t *testing.T) {
+	c := newCompanionState(nil)
+	c.PlayAction("jump", 0)
+	if len(c.actionQueue) != 1 || c.actionQueue[0].name != "jump" {
+		t.Fatalf("jump queue = %v", c.actionQueue)
+	}
+	if c.reaction != "" {
+		t.Fatalf("physical jump set the legacy head beat %q", c.reaction)
+	}
+	// Aliases and case fold: greet is the wave clip.
+	c.PlayAction("Greet", 0)
+	if got := c.actionQueue[len(c.actionQueue)-1].name; got != "wave" {
+		t.Fatalf("Greet queued %q, want wave", got)
+	}
+	// Dance carries its requested loop duration.
+	c.PlayAction("dance", 2.5)
+	last := c.actionQueue[len(c.actionQueue)-1]
+	if last.name != "dance" || absf(last.duration-2.5) > 1e-6 {
+		t.Fatalf("dance queue = %+v", last)
+	}
+	// Legacy gestures stay head-beat only, no physical queue entry.
+	before := len(c.actionQueue)
+	c.PlayAction("nod", 0)
+	if len(c.actionQueue) != before || c.reaction != "beat" {
+		t.Fatalf("nod: queue grew to %d, reaction=%q", len(c.actionQueue), c.reaction)
+	}
+	// Bridge shape: {"action":"spin"} reaches the same queue via evAction.
+	c2 := newCompanionState(nil)
+	c2.handleEvent(ev(evAction, `{"action":"spin"}`))
+	if len(c2.actionQueue) != 1 || c2.actionQueue[0].name != "spin" {
+		t.Fatalf("evAction spin queue = %v", c2.actionQueue)
+	}
+}
+
+func TestEmotionReflexesAreOccasionalAndCooldownGated(t *testing.T) {
+	c := newCompanionState(nil)
+	fired := false
+	for i := 0; i < 200 && !fired; i++ {
+		c.reflexCooldown = 0
+		before := c.reflexCount
+		c.SetEmotion("excited", 1)
+		fired = c.reflexCount > before
+	}
+	if !fired {
+		t.Fatal("excited never reflexed a clap in 200 tries (p=0.4)")
+	}
+	found := false
+	for _, qa := range c.actionQueue {
+		if qa.name == "clap" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("excited reflex queued %v, want a clap", c.actionQueue)
+	}
+	// Cooldown: an immediate second strong emotion cannot fire again.
+	count := c.reflexCount
+	c.SetEmotion("excited", 1)
+	c.SetEmotion("surprised", 1)
+	if c.reflexCount != count {
+		t.Fatal("reflex fired during its cooldown")
+	}
+	// Speaking suspends reflexes entirely.
+	c.speaking = true
+	c.reflexCooldown = 0
+	for i := 0; i < 20; i++ {
+		c.SetEmotion("excited", 1)
+	}
+	if c.reflexCount != count {
+		t.Fatal("reflex fired while speaking")
+	}
+	// Surprise -> small hop.
+	c.speaking = false
+	hopped := false
+	for i := 0; i < 300 && !hopped; i++ {
+		c.reflexCooldown = 0
+		before := c.reflexCount
+		c.SetEmotion("surprised", 0.9)
+		if c.reflexCount > before {
+			hopped = c.actionQueue[len(c.actionQueue)-1].name == "jump"
+		}
+	}
+	if !hopped {
+		t.Fatal("surprise never reflexed a small hop in 300 tries (p=0.3)")
+	}
+}

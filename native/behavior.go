@@ -25,6 +25,10 @@ type autopilot struct {
 	climb   *Surface // window top she is hopping onto, nil for a plain walk
 	pause   float32  // autonomy is suspended after user input
 	driving bool     // the autopilot itself set the current Walk intent
+	// pendingAction is an ambient physical action rolled on arrival at a
+	// destination ("wave"/"clap"/"bow"); the renderer drains it and applies
+	// its own longer cooldown, so this only ever *offers* a gesture.
+	pendingAction string
 }
 
 func newAutopilot(seed uint32) *autopilot {
@@ -86,6 +90,7 @@ func (a *autopilot) Update(dt float32, b *Body, surfaces []Surface, bounds [4]fl
 			a.state = bRest
 			a.timer = 3 + 3*a.rand01()
 			a.climb = nil
+			a.pendingAction = a.rollAmbientAction()
 			break
 		}
 		dir := float32(1)
@@ -100,6 +105,21 @@ func (a *autopilot) Update(dt float32, b *Body, surfaces []Surface, bounds [4]fl
 			a.timer = 0.8 + 2*a.rand01()
 		}
 	}
+}
+
+// ambientActionChance is the probability that arriving somewhere earns a
+// small physical gesture. Low on purpose: the renderer adds its own 12 s
+// cooldown on top.
+const ambientActionChance = 0.18
+
+var ambientActions = []string{"wave", "clap", "bow"}
+
+// rollAmbientAction picks the gesture offered on arrival, or "" for none.
+func (a *autopilot) rollAmbientAction() string {
+	if a.rand01() >= ambientActionChance {
+		return ""
+	}
+	return ambientActions[int(a.rand01()*float32(len(ambientActions)))%len(ambientActions)]
 }
 
 // stop releases a Walk intent the autopilot set, without touching a Walk the

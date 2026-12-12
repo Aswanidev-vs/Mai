@@ -480,8 +480,37 @@ Go -> renderer (received and applied):
   as the buffer fills. PCM that arrives while no sentence is playing is still
   collected into a pending envelope and bound to the next `chat.response`,
   which keeps prefetch-style publishers and the synthetic hub tests working.
-- `companion.action` / `companion.dance`: expression + head beat reaction. The
-  asset set has no action VRMA, so nothing pretends to be a full dance clip.
+- `companion.action` / `companion.dance`: physical actions (`actions.go`).
+  `jump`/`wave`/`clap` play the repo-root `vrma/Jump.vrma`,
+  `Goodbye.vrma` and `Clapping.vrma` clips (52 channels, ~3.93 s each,
+  discovered relative to the working directory or executable, or supplied
+  with `-jump`/`-wave`/`-clap`; absent clips degrade gracefully — jump
+  falls back to a procedural hop, wave/clap keep the expression reaction).
+  `spin` (root yaw 360° eased over 0.8 s), `bow` (spine+chest+head fold over
+  1.2 s) and `backflip` (jump clip compressed onto a ~1 s arc plus a root
+  pitch flip, landing upright) are procedural. `walk`/`run` set a persistent
+  locomotion intent (arrow keys always preempt it); `stop` fades the current
+  action out. One action plays at a time over the base clip with a 0.25 s
+  smoothstep blend in/out (snapshot blend, never a pop); requests queue
+  (single slot, latest wins) behind locomotion and drop while the physics
+  body is airborne unless jump-family. `dance` loops only a clip supplied
+  with `-dance`: the bundled `VRMA_MotionPack` clips are poses (show body,
+  greeting, peace, shoot, spin, model pose, squat — probed 7.3–11.8 s), not
+  dances, so none is mislabelled as one. Autopilot ambient gestures
+  (`behavior.go`, on arrival, 18% roll, 12 s renderer cooldown) and emotion
+  reflexes (strong surprise → small hop, excitement → clap; 6 s cooldown,
+  never while speaking) feed the same queue.
+- Richer expressions (`companion.go`): `mai.vrm` presets are only happy,
+  angry, sad, relaxed, surprised, aa/ih/ou/ee/oh, blink/blinkLeft/blinkRight
+  and neutral — no blush/think/lookUp — so `shy` (happy 0.3 + down/aside
+  gaze aversion + head tilt), `shock` (surprised 0.9 + aa 0.35 spike,
+  1.4 s hold), `flabbergasted` (surprised 0.8 + aa 0.5 + head recoil/spine
+  lean-back), `thinking` (look-up gaze under the existing down-aversion),
+  and pose/gaze/lean enrichments for excited/touched/tease/skeptical/
+  stressed/frustrated are built from those presets plus head, gaze and
+  spine offsets. Intensity scales weights and offsets alike; pose/gaze/lean
+  crossfade and decay to neutral with the weights. Lip sync remains the
+  last writer for mouth shapes while a sentence plays.
 - `companion.automation` is not consumed yet: desktop automation gestures are
   choreography the native character does not implement (Phase 9 scope).
 

@@ -50,6 +50,10 @@ func main() {
 	walkPath := flag.String("walk", "", "VRMA locomotion clip played while walking")
 	walkLeftPath := flag.String("walk-left", "", "VRMA walk clip played moving left (profile)")
 	walkRightPath := flag.String("walk-right", "", "VRMA walk clip played moving right (profile)")
+	jumpPath := flag.String("jump", "", "VRMA jump action clip (default: vrma/Jump.vrma when present)")
+	wavePath := flag.String("wave", "", "VRMA wave action clip (default: vrma/Goodbye.vrma when present)")
+	clapPath := flag.String("clap", "", "VRMA clap action clip (default: vrma/Clapping.vrma when present)")
+	dancePath := flag.String("dance", "", "VRMA dance clip looped for companion.dance (default: none — no bundled MotionPack clip is a dance)")
 	physics := flag.Bool("physics", false, "enable desktop physics (gravity, walking, jumping)")
 	autopilot := flag.Bool("autopilot", true, "let the companion wander, perch and rest on her own (-physics only)")
 	windowSurfaces := flag.Bool("windows", false, "use desktop window top edges as platforms")
@@ -63,6 +67,7 @@ func main() {
 
 	var char *characterData
 	var idleClip, walkClip, walkLeftClip, walkRightClip *animationClip
+	var actionClips actionLibrary
 	if *vrmPath != "" {
 		var err error
 		if char, err = loadCharacter(*vrmPath); err != nil {
@@ -86,6 +91,40 @@ func main() {
 		}
 		if debugCharacter {
 			fmt.Printf("[ANIM] %s: %d channels, %.2fs\n", clips[0].Name, len(clips[0].Channels), clips[0].Duration)
+		}
+		return &clips[0]
+	}
+	// loadOptionalClip loads an action clip that may legitimately be absent:
+	// discovery (resolveActionClipPath) is silent, an explicit flag that
+	// fails to load warns once and the action degrades gracefully instead
+	// of aborting startup.
+	loadOptionalClip := func(flagPath, file, label string) *animationClip {
+		if char == nil {
+			if flagPath != "" {
+				fmt.Fprintf(os.Stderr, "native: warning: %s clip skipped (needs -vrm)\n", label)
+			}
+			return nil
+		}
+		path := resolveActionClipPath(flagPath, file)
+		if path == "" {
+			return nil
+		}
+		animDoc, err := vrm.Load(path)
+		if err != nil {
+			if flagPath != "" || debugCharacter {
+				fmt.Fprintf(os.Stderr, "native: warning: %s clip %s: %v (skipping)\n", label, path, err)
+			}
+			return nil
+		}
+		clips := clipsFromVRMA(animDoc, char.hipsHeight())
+		if len(clips) == 0 {
+			if flagPath != "" || debugCharacter {
+				fmt.Fprintf(os.Stderr, "native: warning: %s clip %s: no retargetable animation (skipping)\n", label, path)
+			}
+			return nil
+		}
+		if debugCharacter {
+			fmt.Printf("[ANIM] %s action %s: %d channels, %.2fs\n", label, clips[0].Name, len(clips[0].Channels), clips[0].Duration)
 		}
 		return &clips[0]
 	}
@@ -120,6 +159,15 @@ func main() {
 		}
 		*dir.dst = loadClip(dir.path)
 	}
+	// Physical-action clips (jump/wave/clap/dance): optional VRMA files.
+	// Dance has no bundled candidate — the MotionPack clips are poses
+	// (show/greeting/peace/shoot/spin/pose/squat), so donating one as
+	// "dance" would be a lie; -dance supplies a real dance clip and a
+	// dropped-in vrma/Dance.vrma is discovered the same way.
+	actionClips.jump = loadOptionalClip(*jumpPath, "vrma/Jump.vrma", "jump")
+	actionClips.wave = loadOptionalClip(*wavePath, "vrma/Goodbye.vrma", "wave")
+	actionClips.clap = loadOptionalClip(*clapPath, "vrma/Clapping.vrma", "clap")
+	actionClips.dance = loadOptionalClip(*dancePath, "vrma/Dance.vrma", "dance")
 	if *exprFlag != "" && char != nil {
 		for _, kv := range strings.Split(*exprFlag, ",") {
 			name, val, ok := strings.Cut(kv, "=")
@@ -156,7 +204,7 @@ func main() {
 		r, err := newRenderer(rendererOptions{
 			validate: *validate, gpuIndex: *gpuIndex, offscreen: true, width: w, height: h,
 			present:   func(raw []byte, w, h uint32) error { return writePNG(path, raw, w, h) },
-			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
+			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, actionClips: actionClips, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "native:", err)
@@ -195,14 +243,14 @@ func main() {
 			window: window, validate: *validate, gpuIndex: *gpuIndex,
 			offscreen: true, width: uint32(*width), height: uint32(*height),
 			present:   withFrameStats(dib.present(window)),
-			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
+			character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, actionClips: actionClips, seek: float32(*seek), samples: uint32(*msaa),
 		})
 		if err == nil {
 			r.clearColor = [4]float32{0, 0, 0, 0}
 		}
 	} else {
 		r, err = newRenderer(rendererOptions{
-			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, seek: float32(*seek), samples: uint32(*msaa),
+			window: window, validate: *validate, gpuIndex: *gpuIndex, character: char, idle: idleClip, walk: walkClip, walkLeft: walkLeftClip, walkRight: walkRightClip, actionClips: actionClips, seek: float32(*seek), samples: uint32(*msaa),
 		})
 	}
 	if err != nil {

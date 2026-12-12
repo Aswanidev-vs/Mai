@@ -132,6 +132,11 @@ func (r *renderer) handleInput(dt float32) {
 		if in.right {
 			dir++
 		}
+		if in.left || in.right || in.space {
+			// The user has the controls: a core-requested walk/run action
+			// yields immediately and stays yielded.
+			r.actionWalk.on = false
+		}
 		r.body.Walk(dir, false)
 		if in.space && !r.spaceHeld {
 			r.body.Jump()
