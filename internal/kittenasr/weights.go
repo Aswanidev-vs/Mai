@@ -83,6 +83,7 @@ func loadWeights(path string) (*weights, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = f.Close() }()
 	quant, err := loadQuantMeta(filepath.Join(filepath.Dir(path), "quant_meta.json"))
 	if err != nil {
 		return nil, err
@@ -227,5 +228,12 @@ func dequantize(f *safetensors.File, name string, e quantEntry) ([]float32, erro
 			rowOut[c] = (qv - zRow[g]) * sRow[g]
 		}
 	})
+	// Drop the File's caches (packed .q bytes plus the .scale/.zero f32
+	// conversions) so they are GC-eligible now instead of accumulating in
+	// the File map for the rest of loadWeights. parallel has joined, so
+	// no worker still reads raw/scale/zero.
+	qt.Release()
+	st.Release()
+	zt.Release()
 	return out, nil
 }

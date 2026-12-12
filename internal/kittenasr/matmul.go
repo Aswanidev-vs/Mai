@@ -4,6 +4,9 @@ import (
 	"math"
 	"runtime"
 	"sync"
+
+	"gonum.org/v1/gonum/blas"
+	"gonum.org/v1/gonum/blas/blas32"
 )
 
 // parallel runs fn(i) for i in [0,n) split across CPU workers.
@@ -39,15 +42,30 @@ func parallel(n int, fn func(i int)) {
 	wg.Wait()
 }
 
+// dot4 computes a·b with four independent accumulators, breaking the
+// single-FMA latency chain the Go compiler will not split (measured ~2x
+// the scalar loop). a and b must have equal length.
+func dot4(a, b []float32) float32 {
+	n := len(a)
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i+3 < n; i += 4 {
+		s0 += a[i] * b[i]
+		s1 += a[i+1] * b[i+1]
+		s2 += a[i+2] * b[i+2]
+		s3 += a[i+3] * b[i+3]
+	}
+	s := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		s += a[i] * b[i]
+	}
+	return s
+}
+
 // matVec computes y = W x where W is [out, in] row-major. y and x may not alias W.
 func matVec(w, x, y []float32, out, in int) {
 	parallel(out, func(o int) {
-		row := w[o*in : (o+1)*in]
-		sum := float32(0)
-		for i := 0; i < in; i++ {
-			sum += row[i] * x[i]
-		}
-		y[o] = sum
+		y[o] = dot4(w[o*in:(o+1)*in], x)
 	})
 }
 
@@ -61,19 +79,30 @@ func matVecBias(w, x, b, y []float32, out, in int) {
 	}
 }
 
+// gemmMinRows is the row count at or above which matMulRows uses Gonum's
+// Sgemm. Below it the existing parallel loop avoids Gonum's goroutine
+// overhead on tiny shapes (e.g. the 13-row conv_out).
+const gemmMinRows = 16
+
 // matMulRows computes Y[t] = W X[t] for each row t of X [rows, in];
 // Y is [rows, out], W is [out, in].
 func matMulRows(w, x, y []float32, rows, out, in int) {
+	if rows >= gemmMinRows {
+		// Y [rows,out] = X [rows,in] * W^T, W is [out,in] row-major.
+		// Equivalent to Sgemm(NoTrans, Trans, rows, out, in, 1, x, in, w, in, 0, y, out).
+		// Called once here (never inside parallel); Gonum spawns its own goroutines.
+		blas32.Gemm(blas.NoTrans, blas.Trans, 1,
+			blas32.General{Rows: rows, Cols: in, Stride: in, Data: x},
+			blas32.General{Rows: out, Cols: in, Stride: in, Data: w},
+			0,
+			blas32.General{Rows: rows, Cols: out, Stride: out, Data: y})
+		return
+	}
 	parallel(rows, func(t int) {
 		xr := x[t*in : (t+1)*in]
 		yr := y[t*out : (t+1)*out]
 		for o := 0; o < out; o++ {
-			row := w[o*in : (o+1)*in]
-			sum := float32(0)
-			for i := 0; i < in; i++ {
-				sum += row[i] * xr[i]
-			}
-			yr[o] = sum
+			yr[o] = dot4(w[o*in:(o+1)*in], xr)
 		}
 	})
 }
@@ -115,9 +144,17 @@ func layerNormRows(x []float32, rows, cols int, weight, bias []float32, eps floa
 
 // rmsNorm applies RMSNorm to a single vector in place (weight may be nil).
 func rmsNorm(x, weight []float32, eps float32) {
-	var sum float32
-	for _, v := range x {
-		sum += v * v
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i+3 < len(x); i += 4 {
+		s0 += x[i] * x[i]
+		s1 += x[i+1] * x[i+1]
+		s2 += x[i+2] * x[i+2]
+		s3 += x[i+3] * x[i+3]
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < len(x); i++ {
+		sum += x[i] * x[i]
 	}
 	inv := float32(1) / float32(math.Sqrt(float64(sum/float32(len(x)))+float64(eps)))
 	if weight != nil {

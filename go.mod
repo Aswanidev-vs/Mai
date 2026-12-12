@@ -1,6 +1,6 @@
 module github.com/user/mai
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/free-llms-foundation/retrieval-go v0.0.0-20260811011700-d2ae47e7ab05
@@ -14,6 +14,7 @@ require (
 	github.com/tggo/goSentencePiece v1.1.0
 	github.com/yalue/onnxruntime_go v1.29.0
 	go.uber.org/goleak v1.3.0
+	gonum.org/v1/gonum v0.17.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

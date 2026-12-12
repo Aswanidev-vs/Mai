@@ -50,6 +50,7 @@ func TestOpenAndConvert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = f.Close() }()
 	if got := f.Names(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
 		t.Fatalf("names = %v", got)
 	}
@@ -74,5 +75,52 @@ func TestOpenAndConvert(t *testing.T) {
 	}
 	if f.Get("missing") != nil {
 		t.Error("missing tensor should be nil")
+	}
+}
+
+// TestOnDemandReads covers the streaming paths: At before any conversion
+// (single-element ReadAt), Raw read on demand, Float32 releasing the raw
+// bytes, Release dropping both caches (a later Float32 re-reads), and
+// Close being idempotent while cached conversions stay usable.
+func TestOnDemandReads(t *testing.T) {
+	f, err := Open(writeTestFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	a := f.MustGet("a") // BF16 [2,2] = [1, -2, 0.5, 3]
+	if got := a.At(1); got != -2 {
+		t.Errorf("At(1) before Float32 = %v, want -2", got)
+	}
+	if a.raw != nil || a.f32 != nil {
+		t.Fatalf("At cached raw/f32 (raw=%v f32=%v), want neither", a.raw, a.f32)
+	}
+	if raw := a.Raw(); len(raw) != 8 {
+		t.Errorf("Raw len = %d, want 8", len(raw))
+	}
+	if got := a.At(2); got != 0.5 { // from the raw cache
+		t.Errorf("At(2) from raw = %v, want 0.5", got)
+	}
+	if got := a.Float32()[3]; got != 3 {
+		t.Errorf("Float32()[3] = %v, want 3", got)
+	}
+	if a.raw != nil {
+		t.Error("Float32 retained raw bytes, want released")
+	}
+	a.Release()
+	if a.raw != nil || a.f32 != nil {
+		t.Fatalf("Release kept caches (raw=%v f32=%v), want both nil", a.raw, a.f32)
+	}
+	if got := a.Float32()[0]; got != 1 { // re-reads from the file
+		t.Errorf("Float32 after Release [0] = %v, want 1", got)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil { // idempotent
+		t.Fatalf("second Close: %v", err)
+	}
+	if got := a.At(0); got != 1 { // cached conversion survives Close
+		t.Errorf("At(0) after Close = %v, want 1", got)
 	}
 }

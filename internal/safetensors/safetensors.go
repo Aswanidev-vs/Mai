@@ -4,6 +4,13 @@
 // minimal, dependency-free reader (the format is designed to be trivial to
 // parse); tensors are returned as float32 slices, converting BF16/F16
 // elements on demand and caching the result.
+//
+// The file itself is never loaded into memory: Open keeps an *os.File and
+// each Tensor records only its absolute offset and byte length. Tensor
+// bytes are read with ReadAt on demand (a fresh buffer per tensor), so
+// peak memory during conversion is the converted weights plus at most one
+// tensor's raw bytes, not the whole checkpoint. Callers should Close the
+// File when done.
 package safetensors
 
 import (
@@ -20,7 +27,11 @@ type Tensor struct {
 	Dtype string
 	Shape []int
 
-	raw []byte    // little-endian element bytes (view into the file data)
+	file   *os.File // shared handle owned by File (closed by File.Close)
+	offset int64    // absolute offset of the tensor's first byte in the file
+	nbytes int      // byte length of the tensor's data
+
+	raw []byte    // cached on-demand element bytes; nil until Raw/Float32 reads them
 	f32 []float32 // cached float32 conversion; nil until Float32 is called
 }
 
@@ -36,59 +47,132 @@ func (t *Tensor) Numel() int {
 	return n
 }
 
-// Float32 returns the tensor data converted to float32 (cached).
+// readRaw returns the tensor's bytes, reading them from the backing file on
+// first use and caching them on the Tensor (until Float32 or Release drops
+// the cache). It panics on read failure, matching the error-free signatures
+// of the public API.
+func (t *Tensor) readRaw() []byte {
+	if t.raw != nil {
+		return t.raw
+	}
+	if t.file == nil {
+		panic("safetensors: tensor has no backing file")
+	}
+	buf := make([]byte, t.nbytes)
+	if t.nbytes > 0 {
+		if _, err := t.file.ReadAt(buf, t.offset); err != nil {
+			panic(fmt.Sprintf("safetensors: reading %d bytes at offset %d: %v", t.nbytes, t.offset, err))
+		}
+	}
+	t.raw = buf
+	return buf
+}
+
+// Float32 returns the tensor data converted to float32 (cached). The
+// tensor's raw bytes are read into a fresh buffer for the conversion and
+// released afterwards: once Float32 returns, only the float32 cache is
+// retained. Calling Float32 again returns the cached slice.
 func (t *Tensor) Float32() []float32 {
 	if t.f32 != nil {
 		return t.f32
 	}
+	switch t.Dtype {
+	case "F32", "BF16", "F16":
+	default:
+		panic("safetensors: unsupported dtype " + t.Dtype)
+	}
+	raw := t.readRaw()
 	n := t.Numel()
 	out := make([]float32, n)
 	switch t.Dtype {
 	case "F32":
 		for i := range out {
-			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(t.raw[i*4:]))
+			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 		}
 	case "BF16":
 		for i := range out {
-			out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(t.raw[i*2:])) << 16)
+			out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16)
 		}
 	case "F16":
 		for i := range out {
-			out[i] = float16To32(binary.LittleEndian.Uint16(t.raw[i*2:]))
+			out[i] = float16To32(binary.LittleEndian.Uint16(raw[i*2:]))
 		}
-	default:
-		panic("safetensors: unsupported dtype " + t.Dtype)
 	}
 	t.f32 = out
-	// The float32 copy is authoritative now; drop the raw view so the
-	// backing file buffer can be freed once every tensor is converted.
+	// The float32 copy is authoritative now; drop the raw bytes so they
+	// can be freed as soon as any caller-held slice goes out of scope.
 	t.raw = nil
 	return out
 }
 
 // At returns element i converted to float32 without caching a full copy
-// (after Float32 has been called it reads the cached conversion).
+// (after Float32 has been called it reads the cached conversion). Before
+// that it reads just the one element from the file (or from the raw cache
+// if Raw was called first). It panics on an unsupported dtype or a failed
+// read.
 func (t *Tensor) At(i int) float32 {
 	if t.f32 != nil {
 		return t.f32[i]
 	}
+	elemSize := 0
 	switch t.Dtype {
 	case "F32":
-		return math.Float32frombits(binary.LittleEndian.Uint32(t.raw[i*4:]))
-	case "BF16":
-		return math.Float32frombits(uint32(binary.LittleEndian.Uint16(t.raw[i*2:])) << 16)
-	case "F16":
-		return float16To32(binary.LittleEndian.Uint16(t.raw[i*2:]))
+		elemSize = 4
+	case "BF16", "F16":
+		elemSize = 2
 	default:
 		panic("safetensors: unsupported dtype " + t.Dtype)
 	}
+	var single [4]byte
+	var elem []byte
+	if t.raw != nil {
+		elem = t.raw[i*elemSize:]
+	} else {
+		if t.file == nil {
+			panic("safetensors: tensor has no backing file")
+		}
+		off := t.offset + int64(i)*int64(elemSize)
+		if _, err := t.file.ReadAt(single[:elemSize], off); err != nil {
+			panic(fmt.Sprintf("safetensors: reading element %d at offset %d: %v", i, off, err))
+		}
+		elem = single[:]
+	}
+	switch t.Dtype {
+	case "F32":
+		return math.Float32frombits(binary.LittleEndian.Uint32(elem))
+	case "BF16":
+		return math.Float32frombits(uint32(binary.LittleEndian.Uint16(elem)) << 16)
+	case "F16":
+		return float16To32(binary.LittleEndian.Uint16(elem))
+	}
+	panic("safetensors: unsupported dtype " + t.Dtype)
 }
 
-// Raw returns the underlying little-endian element bytes.
-func (t *Tensor) Raw() []byte { return t.raw }
+// Raw returns the tensor's little-endian element bytes, reading them from
+// the backing file on demand and caching them on the Tensor. The returned
+// slice is shared with the cache: do not mutate it. Release (or Float32)
+// drops the Tensor's reference so the bytes become GC-eligible once
+// caller-held slices are gone. It panics on a failed read.
+func (t *Tensor) Raw() []byte { return t.readRaw() }
 
-// File is a loaded safetensors file.
+// Release drops the Tensor's cached raw bytes and float32 conversion, so
+// the memory can be freed once caller-held slices (e.g. a dequantized
+// copy) are the only references left. A later Raw/Float32/At re-reads the
+// tensor from the backing file (which must still be open).
+func (t *Tensor) Release() {
+	if t == nil {
+		return
+	}
+	t.raw = nil
+	t.f32 = nil
+}
+
+// File is an open safetensors file. It holds only the file handle and the
+// header: tensor bytes stay on disk until a Tensor reads them. Close it
+// when done loading.
 type File struct {
+	file    *os.File
+	base    int64 // absolute offset where tensor data starts (8 + header length)
 	tensors map[string]*Tensor
 	names   []string
 }
@@ -99,39 +183,82 @@ type headerEntry struct {
 	DataOffsets [2]int `json:"data_offsets"`
 }
 
-// Open loads a safetensors file. The whole file is read into memory; tensor
-// data are views into that buffer (no per-tensor copies until Float32).
+// Open opens a safetensors file without loading it into memory: only the
+// JSON header is read, and each Tensor records its file offset and byte
+// length for on-demand ReadAt reads.
 func Open(path string) (*File, error) {
-	data, err := os.ReadFile(path)
+	fh, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 8 {
+	ok := false
+	defer func() {
+		if !ok {
+			_ = fh.Close()
+		}
+	}()
+	info, err := fh.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	if size < 8 {
 		return nil, fmt.Errorf("safetensors: %s: file too small", path)
 	}
-	headerLen := binary.LittleEndian.Uint64(data[:8])
-	if headerLen > uint64(len(data))-8 {
+	var lenBuf [8]byte
+	if _, err := fh.ReadAt(lenBuf[:], 0); err != nil {
+		return nil, fmt.Errorf("safetensors: %s: reading header length: %w", path, err)
+	}
+	headerLen := binary.LittleEndian.Uint64(lenBuf[:])
+	if headerLen > uint64(size-8) {
 		return nil, fmt.Errorf("safetensors: %s: header length %d exceeds file", path, headerLen)
 	}
+	headerBytes := make([]byte, headerLen)
+	if headerLen > 0 {
+		if _, err := fh.ReadAt(headerBytes, 8); err != nil {
+			return nil, fmt.Errorf("safetensors: %s: reading header: %w", path, err)
+		}
+	}
 	var header map[string]headerEntry
-	if err := json.Unmarshal(data[8:8+headerLen], &header); err != nil {
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
 		return nil, fmt.Errorf("safetensors: %s: bad header: %w", path, err)
 	}
-	base := 8 + int(headerLen)
-	f := &File{tensors: make(map[string]*Tensor, len(header))}
+	base := int64(8) + int64(headerLen)
+	f := &File{file: fh, base: base, tensors: make(map[string]*Tensor, len(header))}
 	for name, e := range header {
 		if name == "__metadata__" {
 			continue
 		}
-		start, end := base+e.DataOffsets[0], base+e.DataOffsets[1]
-		if start < base || end > len(data) || end < start {
+		startRel, endRel := int64(e.DataOffsets[0]), int64(e.DataOffsets[1])
+		start, end := base+startRel, base+endRel
+		if startRel < 0 || end < start || end > size {
 			return nil, fmt.Errorf("safetensors: %s: tensor %q offsets out of range", path, name)
 		}
-		f.tensors[name] = &Tensor{Dtype: e.Dtype, Shape: e.Shape, raw: data[start:end]}
+		f.tensors[name] = &Tensor{
+			Dtype:  e.Dtype,
+			Shape:  e.Shape,
+			file:   fh,
+			offset: start,
+			nbytes: int(end - start),
+		}
 		f.names = append(f.names, name)
 	}
 	sort.Strings(f.names)
+	ok = true
 	return f, nil
+}
+
+// Close closes the backing file handle. It is idempotent. Slices already
+// obtained via Float32 or Raw remain usable, but a later read that needs
+// the disk (Raw/Float32/At on an uncached tensor) will panic. Close must
+// not run concurrently with tensor reads.
+func (f *File) Close() error {
+	if f == nil || f.file == nil {
+		return nil
+	}
+	err := f.file.Close()
+	f.file = nil
+	return err
 }
 
 // Names returns all tensor names in sorted order.

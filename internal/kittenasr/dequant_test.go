@@ -52,6 +52,7 @@ func TestDequantizeExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = f.Close() }()
 	got, err := dequantize(f, "w", quantEntry{Bits: 4, Group: 3, Cols: 6, Shape: []int{2, 6}})
 	if err != nil {
 		t.Fatal(err)
