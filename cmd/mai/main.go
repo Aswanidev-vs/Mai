@@ -2149,6 +2149,15 @@ func main() {
 		}
 	}
 
+	// enterWakeWord returns to wake-word state with a fresh spotter stream.
+	// Audio the spotter buffered before/during a turn (e.g. a "Mai" the
+	// follow-up VAD path consumed without a KWS detection) must not sit
+	// undecided in the stream and re-fire as a phantom wake afterwards.
+	enterWakeWord := func() {
+		spotter.Reset(kwsStream)
+		state = StateWakeWord
+	}
+
 	// finalizeTurn routes the accumulated utterance to the agent/legacy
 	// pipeline and resets all per-turn state.
 	//
@@ -2184,7 +2193,7 @@ func main() {
 
 		if finalText == "" {
 			resetASR()
-			state = StateWakeWord
+			enterWakeWord()
 			sessionText = ""
 			sessionSamples = nil
 			prosodySamples = nil
@@ -2198,7 +2207,7 @@ func main() {
 		if isLikelyRepetitiveTranscript(finalText) {
 			log.Printf("[ASR] Rejecting repetitive transcript: %q", finalText)
 			resetASR()
-			state = StateWakeWord
+			enterWakeWord()
 			sessionText = ""
 			sessionSamples = nil
 			prosodySamples = nil
@@ -2225,7 +2234,7 @@ func main() {
 		// the agent/legacy worker. Either consumer can start TTS immediately;
 		// clearing the turn state first keeps the finished command and its
 		// endpoint state from bleeding into the reply's playback window.
-		state = StateWakeWord
+		enterWakeWord()
 		sessionText = ""
 		sessionSamples = nil
 		prosodySamples = nil
@@ -2420,7 +2429,7 @@ func main() {
 						}
 						sessionSamples = nil
 						sessionText = ""
-						state = StateWakeWord
+						enterWakeWord()
 					} else {
 						sessionText = text
 						if text != "" {
@@ -2454,7 +2463,7 @@ func main() {
 					offlineForced = true
 				} else {
 					sessionText = ""
-					state = StateWakeWord
+					enterWakeWord()
 				}
 				sessionSamples = nil
 				return
@@ -2895,9 +2904,13 @@ func main() {
 			// Rate-limited because this runs on the pipeline goroutine: an
 			// unbuffered write per frame competes with the serial drain and shows
 			// up as dropped frames.
-			for spotter.IsReady(kwsStream) {
+			// Bounded per frame: after any pipeline stall the spotter backlog
+			// would otherwise decode in one burst on this goroutine (and the
+			// old per-decode fmt.Print("*") wrote to stdout inside the same
+			// loop — unbuffered writes here compete with the serial drain).
+			// Remaining backlog drains over the next frames; sherpa buffers it.
+			for decodes := 0; decodes < 8 && spotter.IsReady(kwsStream); decodes++ {
 				spotter.Decode(kwsStream)
-				fmt.Print("*")
 				result := spotter.GetResult(kwsStream)
 				if result.Keyword == "" {
 					continue
