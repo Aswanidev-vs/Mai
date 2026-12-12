@@ -251,6 +251,9 @@ ws.on('emotion.mai', (params) => {
     const emotion = params.emotion || 'neutral';
     const intensity = Math.min(0.7, Math.max(0.2, Number(params.intensity) || 0.4));
     character.setEmotion(emotion, intensity);
+    // Optional on existing events: a backend-congruent physical action riding
+    // along with the emotion (cooldown-gated inside character.js).
+    if (params.action) character.performAction(params.action, params.duration, { source: 'emotion' });
 });
 
 ws.on('config.changed', (params) => {
@@ -263,10 +266,15 @@ ws.on('companion.dance', () => {
     character.dance();
 });
 
-// Explicit action request from backend (motion + expression together)
+// Explicit action request from backend (motion + expression together).
+// params.action is the shared key (jump/spin/backflip/wave/clap/walk/run/
+// bow/dance); params.emotion/intensity, when present, ride along as the face.
 ws.on('companion.action', (params) => {
     if (!params || !params.action) return;
     console.log('[Action] Triggered:', params.action, params.duration);
+    if (params.emotion) {
+        character.setEmotion(params.emotion, Number(params.intensity) || 0.6);
+    }
     if (typeof character.performAction === 'function') {
         character.performAction(params.action, params.duration);
     } else if (params.action === 'dance' && typeof character.dance === 'function') {

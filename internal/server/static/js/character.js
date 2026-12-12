@@ -22,7 +22,8 @@ const LIP_CAP = 0.7;
 const LIP_SILENCE_VOL = 0.04;
 const LIP_IDLE_MS = 160;
 const LIP_RELEASE_DURATION_MS = 200; // Smooth crossfade when speech ends (Airi: RELEASE_DURATION_MS)
-const EXPRESSION_RESET_MS = 4000;
+// Emotion decay-to-neutral timing lives in EMOTION_MAP holdSec (utils.js),
+// advanced by frame dt in _updateExpressions — no wall-clock reset timer.
 
 // Spring-damper head physics, critically damped (ζ = 1): the head follows
 // the eyes as fast as possible without overshoot/oscillation. Eyes lead via
@@ -122,22 +123,12 @@ const GAZE_AVERT_CHANCE = 0.85;         // chance an expired aversion timer fire
 const GAZE_AVERT_MIN_S = 6;             // min seconds between aversions
 const GAZE_AVERT_MAX_S = 14;
 
-const EMOTION_MAP = {
-    happy:     { expression: [{ name: 'happy', value: 0.7 }], blendDuration: 0.4, facialKey: 'happy' },
-    sad:       { expression: [{ name: 'sad', value: 0.65 }], blendDuration: 0.5, facialKey: 'sad' },
-    angry:     { expression: [{ name: 'angry', value: 0.65 }], blendDuration: 0.3, facialKey: 'angry' },
-    surprised: { expression: [{ name: 'surprised', value: 0.75 }, { name: 'aa', value: 0.12 }], blendDuration: 0.15, facialKey: 'surprised' },
-    neutral:   { expression: [{ name: 'neutral', value: 1.0 }], blendDuration: 0.6, facialKey: null },
-    think:     { expression: [{ name: 'think', value: 0.6 }, { name: 'lookUp', value: 0.12 }], blendDuration: 0.5, facialKey: null },
-    calm:      { expression: [{ name: 'neutral', value: 1.0 }], blendDuration: 0.7, facialKey: null },
-    stressed:  { expression: [{ name: 'angry', value: 0.5 }, { name: 'think', value: 0.2 }], blendDuration: 0.35, facialKey: 'angry' },
-    excited:   { expression: [{ name: 'surprised', value: 0.6 }, { name: 'happy', value: 0.3 }, { name: 'aa', value: 0.12 }], blendDuration: 0.2, facialKey: 'happy' },
-    frustrated:{ expression: [{ name: 'angry', value: 0.55 }, { name: 'sad', value: 0.12 }], blendDuration: 0.35, facialKey: 'angry' },
-    tease:     { expression: [{ name: 'happy', value: 0.38 }, { name: 'think', value: 0.12 }], blendDuration: 0.3, facialKey: 'happy' },
-    shy:       { expression: [{ name: 'happy', value: 0.25 }, { name: 'blush', value: 0.5 }], blendDuration: 0.35, facialKey: 'happy' },
-    touched:   { expression: [{ name: 'happy', value: 0.45 }, { name: 'relaxed', value: 0.2 }], blendDuration: 0.4, facialKey: 'happy' },
-    skeptical: { expression: [{ name: 'think', value: 0.45 }, { name: 'surprised', value: 0.2 }], blendDuration: 0.3, facialKey: null },
-};
+// EMOTION_MAP / ACTION_DEFS and their pure helpers (resolveEmotionName,
+// buildEmotionTargets, spinAngleAt, locomotionPoseAt, cooldowns, …) live in
+// utils.js (loaded before this module) so they are unit-testable without
+// three.js. They only ever name presets mai.vrm actually has
+// (happy/angry/sad/relaxed/surprised/aa/ih/ou/ee/oh/blink*/neutral);
+// everything else (shy gaze, think look-up, shock recoil) is bones.
 
 const VOWEL_MAP = { A: 'aa', E: 'ee', I: 'ih', O: 'oh', U: 'ou' };
 
@@ -272,7 +263,34 @@ class CharacterRenderer {
         this.isTransitioning = false;
         this.transitionProgress = 0;
         this.currentEmotion = null;
-        this.expressionResetTimer = null;
+        // Frame-driven emotion state (replaces the old setTimeout decay):
+        // targets blend in, hold, then decay back to neutral in _updateExpressions.
+        this._emotionTargets = new Map();
+        this._emotionStarts = new Map();
+        this._emotionTouched = new Set();
+        this._emotionIntensity = 0.5;
+        this._emotionAge = 0;
+        this._emotionHoldSec = 4;
+        this._emotionDecaying = false;
+        this._emotionWeight = 0;       // posture/gaze weight, damped 0..1
+        this._emotionPosture = null;
+        this._emotionLean = 0;
+        this._emotionGaze = null;
+        this._availableExpressions = null; // Set built at model load
+        this._pendingEmotion = null;       // setEmotion called before load
+
+        // ── Physical actions (companion.action / emotion micro-actions) ──
+        this._actionTime = 0;              // injected clock, advanced by dt
+        this._actionCooldowns = createActionCooldowns();
+        this._currentAction = null;        // one at a time, never overlapping
+        this._idleAction = null;           // the looping idle mixer action
+        this._actionDrivenNodes = new Set(); // node names the active clip drives
+        this._vrmaLoader = null;
+        this._vrmaClipCache = new Map();   // url+flags -> Promise<clip|null>
+        this._rootBase = null;             // {x,y,z,rx,ry,rz} of vrmGroup
+        this._armSettle = null;            // {from:{bone:quat}, t, dur}
+        this._locoPose = { leftLegPitch: 0, rightLegPitch: 0, leftKneePitch: 0, rightKneePitch: 0, leftFootPitch: 0, rightFootPitch: 0, leftArmPitch: 0, rightArmPitch: 0, bob: 0 };
+        this._gazeBiased = new THREE.Vector3();
         this.agentStatus = 'idle';   // idle | thinking | speaking | listening
         this.phase = 'idle';          // backend-driven turn phase
 
@@ -1092,6 +1110,26 @@ class CharacterRenderer {
             this.motionTime = 0;
             this.motionPlaying = false;
 
+            // Enumerate the presets this model actually has and build every
+            // emotion combo from those only (mai.vrm: happy/angry/sad/
+            // relaxed/surprised/aa/ih/ou/ee/oh/blink*/neutral — no blush,
+            // think or lookUp exists to be written).
+            this._availableExpressions = availableExpressionNames(vrm.expressionManager);
+            if (this._availableExpressions.size === 0) {
+                console.warn('[VRM] No expression presets enumerated; emotion targets will trust the map');
+            } else {
+                console.log('[VRM] Expressions available:', [...this._availableExpressions].join(', '));
+            }
+            this._rootBase = {
+                x: this.vrmGroup.position.x, y: this.vrmGroup.position.y, z: this.vrmGroup.position.z,
+                rx: this.vrmGroup.rotation.x, ry: this.vrmGroup.rotation.y, rz: this.vrmGroup.rotation.z,
+            };
+            if (this._pendingEmotion) {
+                const pending = this._pendingEmotion;
+                this._pendingEmotion = null;
+                this._setEmotion(pending.emotion, pending.intensity);
+            }
+
             try {
                 const vrmaAnims = vrmaGltf?.userData?.vrmAnimations;
                 if (vrmaAnims && vrmaAnims.length > 0) {
@@ -1121,11 +1159,7 @@ class CharacterRenderer {
                     // idle layer restores stripped bones to this base before
                     // adding its offsets, so it can neither drift nor impose
                     // a hardcoded pose on a differently-authored model.
-                    this._idleDriven = new Set();
                     this._idleBaseQuats = {};
-                    for (const track of clip.tracks) {
-                        this._idleDriven.add(track.name.slice(0, track.name.lastIndexOf('.')));
-                    }
                     for (const bone of armBones) {
                         const nodeName = vrm.humanoid.getNormalizedBoneNode(bone)?.name;
                         if (!nodeName) continue;
@@ -1145,9 +1179,19 @@ class CharacterRenderer {
                     clip.tracks = clip.tracks.filter(track =>
                         !armTrackPrefixes.some(prefix => track.name.startsWith(prefix)));
 
+                    // Built AFTER stripping so it names only what the mixer
+                    // actually drives now; the procedural layer restores its
+                    // captured base on everything else (the stripped arms).
+                    this._idleDriven = new Set();
+                    for (const track of clip.tracks) {
+                        this._idleDriven.add(track.name.slice(0, track.name.lastIndexOf('.')));
+                    }
+
                     this.mixer = new THREE.AnimationMixer(vrm.scene);
                     const action = this.mixer.clipAction(clip);
                     action.play();
+                    this._idleAction = action;
+                    this.mixer.addEventListener('finished', (e) => this._onMixerFinished(e));
                 }
             } catch (e) {
                 console.error('[VRM] VRMA playback error:', e);
@@ -1211,17 +1255,27 @@ class CharacterRenderer {
         return true;
     }
 
+    // Write an expression only when the loaded model actually has it, so a
+    // missing preset can never be written (three-vrm would no-op it, but
+    // the guard keeps intent explicit and testable).
+    _setExpressionValue(name, value) {
+        const em = this.vrm?.expressionManager;
+        if (!em) return;
+        if (this._availableExpressions && this._availableExpressions.size > 0
+            && !this._availableExpressions.has(name)) return;
+        em.setValue(name, value);
+    }
+
     stopMotion() {
         this.motionPlaying = false;
         this.currentMotion = null;
         if (this.vrm?.expressionManager) {
-            this.vrm.expressionManager.setValue('blinkLeft', 0);
-            this.vrm.expressionManager.setValue('blinkRight', 0);
-            this.vrm.expressionManager.setValue('happy', 0);
-            this.vrm.expressionManager.setValue('sad', 0);
-            this.vrm.expressionManager.setValue('blush', 0);
+            this._setExpressionValue('blinkLeft', 0);
+            this._setExpressionValue('blinkRight', 0);
+            this._setExpressionValue('happy', 0);
+            this._setExpressionValue('sad', 0);
             if (!this.speaking) {
-                this.vrm.expressionManager.setValue('aa', 0);
+                this._setExpressionValue('aa', 0);
             }
         }
     }
@@ -1315,9 +1369,10 @@ class CharacterRenderer {
                 em.setValue('aa', mouthOpen * 0.7);
             }
 
-            // Blush / cheek
+            // Cheek raise (Live2D blush curve): mai.vrm has no blush preset,
+            // so this reads as a small happy lift instead of a no-op write.
             if (cheek !== null && cheek > 0.2) {
-                em.setValue('blush', Math.max(em.getValue('blush') || 0, cheek));
+                em.setValue('happy', Math.max(em.getValue('happy') || 0, cheek * 0.3));
             }
         }
 
@@ -1436,8 +1491,21 @@ class CharacterRenderer {
                     this.lipSyncRelease.lastForcedValue = 0;
                 }
             } else {
-                // Fully released — force closed every frame (don't linger).
+                // Fully released — force closed every frame (don't linger),
+                // except an 'aa' the expression layer owns (shock/excited
+                // gasp): lip sync is last writer only while speaking or
+                // releasing, so a non-speaking expression 'aa' survives.
+                // During an expression transition _updateExpressions (which
+                // ran earlier this frame) owns the value; afterwards the
+                // sustained target is re-asserted here.
+                const exprAa = this._emotionTargets?.get('aa') || 0;
+                const exprAaActive = exprAa > 0.01
+                    || (this.isTransitioning && (this._emotionStarts?.get('aa') || 0) > 0.01);
                 for (const bs of Object.values(VOWEL_MAP)) {
+                    if (bs === 'aa' && exprAaActive) {
+                        if (!this.isTransitioning) this.vrm.expressionManager.setValue('aa', exprAa);
+                        continue;
+                    }
                     this.smoothedVowels[bs] = 0;
                     if (this._lipWeights) this._lipWeights[bs] = 0;
                     this.vrm.expressionManager.setValue(bs, 0);
@@ -1712,9 +1780,19 @@ class CharacterRenderer {
             this.gazePoint.y = lerp(this.gazePoint.y, this.defaultLookAt.y + 0.05, 0.25);
         }
 
+        // Emotion gaze bias (shy looks down/away, think looks up): applied to
+        // a reused copy each frame so saccades keep owning gazePoint and the
+        // bias can never accumulate. Eyes lead via fixation; head follows.
+        this._gazeBiased.copy(this.gazePoint);
+        if (this._emotionGaze && (this._emotionWeight || 0) > 0.001) {
+            const gs = (0.4 + 0.6 * (this._emotionIntensity ?? 0.5)) * this._emotionWeight;
+            this._gazeBiased.x += this._emotionGaze.x * gs;
+            this._gazeBiased.y += this._emotionGaze.y * gs;
+        }
+
         // Ease the fixation target toward the chosen gaze point.
         const lerpSpeed = 1 - Math.exp(-12 * delta);
-        this.fixationTarget.lerp(this.gazePoint, lerpSpeed);
+        this.fixationTarget.lerp(this._gazeBiased, lerpSpeed);
         // Tiny constant micro-drift so the eyes never feel frozen.
         if (!this.reducedMotion) {
             this.fixationTarget.x += Math.sin(performance.now() * 0.0007) * 0.004;
@@ -1785,56 +1863,92 @@ class CharacterRenderer {
     }
 
     _setEmotion(name, intensity = 1) {
-        if (!this.vrm?.expressionManager) return;
-        clearTimeout(this.expressionResetTimer);
-        if (!Object.hasOwn(EMOTION_MAP, name)) return;
-        const st = EMOTION_MAP[name];
-        this.currentEmotion = name;
+        const canonical = resolveEmotionName(name) || 'neutral';
+        const norm = this._clampIntensity(Number.isFinite(intensity) ? intensity : 0.5);
+        this.currentEmotion = canonical;
+        this._emotionIntensity = norm;
+        if (!this.vrm?.expressionManager) {
+            // Model not loaded yet: remember and apply at load.
+            this._pendingEmotion = { emotion: canonical, intensity: norm };
+            return;
+        }
+        const built = buildEmotionTargets(canonical, norm, this._availableExpressions, { speaking: this.speaking });
+        this._emotionPosture = built.posture;
+        this._emotionLean = built.lean;
+        this._emotionGaze = built.gaze;
+        this._emotionHoldSec = built.holdSec;
+        this._emotionAge = 0;
+        this._emotionDecaying = false;
+        this._blendDuration = built.blendDuration;
+        this._beginExpressionTransition(built.targets);
+    }
+
+    // Capture live values as transition starts (smooth from whatever the
+    // face is doing now) and aim every previously-touched preset at its
+    // new target (0 unless the new emotion names it).
+    _beginExpressionTransition(targetObj) {
+        const em = this.vrm?.expressionManager;
+        if (!em) return;
+        this._emotionStarts.clear();
+        this._emotionTargets.clear();
+        const names = new Set([...this._emotionTouched, ...Object.keys(targetObj || {})]);
+        for (const n of names) {
+            this._emotionStarts.set(n, em.getValue(n) || 0);
+            const t = targetObj && Object.prototype.hasOwnProperty.call(targetObj, n) ? targetObj[n] : 0;
+            this._emotionTargets.set(n, this._clampIntensity(t));
+            this._emotionTouched.add(n);
+        }
         this.isTransitioning = true;
         this.transitionProgress = 0;
+        // Keep the legacy maps mirroring the same state for any reader.
+        this.currentExpressionValues = this._emotionStarts;
+        this.targetExpressionValues = this._emotionTargets;
+    }
 
-        // Airi-style: Capture current values BEFORE resetting for smooth transition
-        this.currentExpressionValues.clear();
-        this.targetExpressionValues.clear();
-        const map = this.vrm.expressionManager.expressionMap || this.vrm.expressionManager._expressionMap;
-        if (map) {
-            for (const n of Object.keys(map)) {
-                const currentValue = this.vrm.expressionManager.getValue(n) || 0;
-                this.currentExpressionValues.set(n, currentValue);
-                this.targetExpressionValues.set(n, 0); // Default target is 0
-            }
+    _beginEmotionDecay() {
+        const neutral = {};
+        if (!this._availableExpressions || this._availableExpressions.size === 0
+            || this._availableExpressions.has('neutral')) {
+            neutral.neutral = 1;
         }
-
-        const norm = this._clampIntensity(intensity);
-        
-        // Use facial expressions JSON if available
-        if (st.facialKey && this.facialExpressions && this.facialExpressions[st.facialKey]) {
-            const facialData = this.facialExpressions[st.facialKey];
-            if (facialData.morphTargets) {
-                for (const [morphName, value] of Object.entries(facialData.morphTargets)) {
-                    this.targetExpressionValues.set(morphName, value * norm);
-                }
-            }
-        }
-        
-        // Fallback to standard expressions
-        for (const e of st.expression || []) {
-            this.targetExpressionValues.set(e.name, e.value * norm);
-        }
+        this._emotionDecaying = true;
+        this._blendDuration = 0.7;
+        this._beginExpressionTransition(neutral);
     }
 
     _updateExpressions(delta) {
-        if (!this.isTransitioning || !this.currentEmotion || !this.vrm?.expressionManager) return;
-        const dur = EMOTION_MAP[this.currentEmotion]?.blendDuration || 0.3;
+        const em = this.vrm?.expressionManager;
+        if (!em || !this.currentEmotion) return;
+
+        // Hold, then decay to neutral — advanced by frame dt (never wall
+        // clock), and paused while speaking so a sentence cannot eat the
+        // expression she is speaking with. Neutral never decays further.
+        if (this.currentEmotion !== 'neutral' && !this._emotionDecaying && !this.speaking) {
+            this._emotionAge += delta;
+            if (isEmotionDecaying(this._emotionAge, this._emotionHoldSec)) this._beginEmotionDecay();
+        }
+        const weightTarget = (this._emotionDecaying || this.currentEmotion === 'neutral') ? 0 : 1;
+        this._emotionWeight = dampStep(this._emotionWeight || 0, weightTarget, delta, 3);
+
+        if (!this.isTransitioning) return;
+        const dur = this._blendDuration || EMOTION_MAP[this.currentEmotion]?.blendDuration || 0.3;
         this.transitionProgress += delta / dur;
         if (this.transitionProgress >= 1) { this.transitionProgress = 1; this.isTransitioning = false; }
-        
+
         // Airi-style: Use easeInOutCubic for all expression transitions
         const eased = this._ease(this.transitionProgress);
-        for (const [n, t] of this.targetExpressionValues) {
-            const s = this.currentExpressionValues.get(n) || 0;
-            const currentValue = s + (t - s) * eased;
-            this.vrm.expressionManager.setValue(n, currentValue);
+        for (const [n, t] of this._emotionTargets) {
+            if (this.speaking && n === 'aa') continue; // lip sync owns the mouth while speaking
+            const s = this._emotionStarts.get(n) || 0;
+            this._setExpressionValue(n, s + (t - s) * eased);
+        }
+        if (!this.isTransitioning && this._emotionDecaying) {
+            this._emotionDecaying = false;
+            this.currentEmotion = 'neutral';
+            this._emotionAge = 0;
+            this._emotionPosture = EMOTION_MAP.neutral.posture;
+            this._emotionLean = 0;
+            this._emotionGaze = null;
         }
     }
 
@@ -1860,12 +1974,12 @@ class CharacterRenderer {
                 { expressions: { neutral: 0.90 + secureRand() * 0.08 }, duration: 1.0 },
                 { expressions: { surprised: 0.05 + secureRand() * 0.04 }, duration: 0.5 },
                 { expressions: { blink: 0.15 + secureRand() * 0.10 }, duration: 0.3 },
-                { expressions: { aa: 0.03 + secureRand() * 0.02 }, duration: 0.4 }, // Slight mouth movement
                 { expressions: { oh: 0.04 + secureRand() * 0.03 }, duration: 0.5 },
                 { expressions: { sad: 0.05 + secureRand() * 0.04 }, duration: 0.6 },     // faint frown flicker
                 { expressions: { angry: 0.04 + secureRand() * 0.04 }, duration: 0.5 },   // brow tension flicker
                 { expressions: { relaxed: 0.06 + secureRand() * 0.05 }, duration: 0.9 }, // soft calm loosening
-                { expressions: { think: 0.05 + secureRand() * 0.04 }, duration: 0.7 },   // fleeting "hm" brow
+                // No mouth micro-shapes: lip sync owns the vowels whenever it
+                // is active/releasing, and a flicker here would be zeroed.
             ];
             const chosen = microOptions[Math.floor(secureRand() * microOptions.length)];
             this.microExpressionTargets = chosen.expressions;
@@ -1966,22 +2080,15 @@ class CharacterRenderer {
         }
         if (!this.restMode) this.breathScale = lerp(this.breathScale, 1.0, 1 - Math.exp(-2 * delta));
 
-        // Enhanced emotion-driven head posture targets with more nuance.
-        let tp = 0, ty = 0, tr = 0;
-        switch (this.currentEmotion) {
-            case 'happy': tp = -0.06; tr = 0.05; ty = 0.02; break;
-            case 'sad': tp = 0.07; tr = -0.03; ty = -0.02; break;
-            case 'surprised': tp = -0.08; ty = 0.03; break;
-            case 'excited': tp = -0.05; tr = 0.04; ty = 0.02; break;
-            case 'stressed': tp = 0.04; tr = -0.03; ty = 0.01; break; // tense, shoulders/chin slightly down
-            case 'frustrated':
-            case 'angry': tp = 0.03; tr = -0.06; ty = 0.01; break;
-            case 'think': ty = 0.07; tp = -0.04; tr = 0.06; break;
-            case 'calm': tp = 0.01; tr = 0.01; break;
-            case 'tease': tp = -0.04; tr = 0.06; ty = 0.03; break;
-            case 'shy': tp = 0.05; tr = -0.04; ty = -0.03; break;
-            case 'touched': tp = -0.03; tr = 0.03; ty = 0.01; break;
-            case 'skeptical': tp = -0.02; tr = -0.05; ty = 0.04; break;
+        // Emotion-driven head posture + spine lean from EMOTION_MAP (utils.js),
+        // scaled by intensity and the decay weight so both fade to neutral.
+        let tp = 0, ty = 0, tr = 0, lean = 0;
+        if (this._emotionPosture && (this._emotionWeight || 0) > 0.001) {
+            const s = (0.4 + 0.6 * (this._emotionIntensity ?? 0.5)) * this._emotionWeight;
+            tp = this._emotionPosture.pitch * s;
+            ty = this._emotionPosture.yaw * s;
+            tr = this._emotionPosture.roll * s;
+            lean = (this._emotionLean || 0) * s;
         }
         if (this.agentStatus === 'thinking') { ty = 0.06; tp = -0.04; tr = 0.06; }
         if (this.restMode) { tp = lerp(tp, 0.06, 0.7); ty = lerp(ty, 0.02, 0.5); }
@@ -2060,15 +2167,27 @@ class CharacterRenderer {
             neck.rotation.y += this.postureHead.yaw * 0.4;
             neck.rotation.z += this.postureHead.roll * 0.4;
         }
+        // Spine lean (shock/flabbergasted recoil, shy hunch): additive on the
+        // mixer/idle spine pose, exactly like the head posture above.
+        if (lean !== 0) {
+            const spine = h.getNormalizedBoneNode('spine');
+            if (spine) spine.rotation.x += lean;
+            const chest = h.getNormalizedBoneNode('chest');
+            if (chest) chest.rotation.x += lean * 0.6;
+        }
     }
 
     // ── Public API ──
     setEmotion(emotion, intensity) {
-        this._setEmotion(emotion || 'calm', intensity || 0.5);
-        clearTimeout(this.expressionResetTimer);
-        if (!this.speaking) {
-            this.expressionResetTimer = setTimeout(() => this._setEmotion('neutral', 1), EXPRESSION_RESET_MS);
-        }
+        const canonical = resolveEmotionName(emotion) || 'neutral';
+        const norm = this._clampIntensity(Number.isFinite(intensity) ? intensity : 0.5);
+        this._setEmotion(canonical, norm);
+        // Congruent micro-action (step-back hop, occasional clap, shy
+        // look-away), gated inside _startAction by active/cooldown rules so
+        // a stream of emotions can never spam physical actions.
+        const micro = emotionMicroAction(canonical, secureRand());
+        if (micro === 'gazeAway') this.setGazeAvoidTrigger();
+        else if (micro) this._startAction(micro, { source: 'emotion', intensity: norm });
         this.lastInteraction = performance.now();
     }
 
@@ -2120,11 +2239,9 @@ class CharacterRenderer {
             this.lipSyncRelease.lastForcedValue = maxW;
             this.visemeSchedule = null;
             this.visemeDuration = 0;
-            // Don't reset vowels immediately — let smoothstep release handle fade-out
-            if (this.currentEmotion && this.currentEmotion !== 'neutral') {
-                clearTimeout(this.expressionResetTimer);
-                this.expressionResetTimer = setTimeout(() => this._setEmotion('neutral', 1), EXPRESSION_RESET_MS);
-            }
+            // Don't reset vowels immediately — let smoothstep release handle
+            // fade-out. Emotion decay is frame-driven in _updateExpressions
+            // and resumes now that speaking has ended.
         }
     }
 
@@ -2199,14 +2316,20 @@ class CharacterRenderer {
     }
 
     // ── Explicit Action Mode ──
-    // Triggers emotion expression + motion3 parameter animation together.
-    performAction(action, duration) {
+    // Physical actions (jump/wave/clap/spin/backflip/bow/walk/run/dance/
+    // stepback) run through the action manager below: VRMA clips crossfade
+    // on the mixer with a procedural fallback, or fully procedural motion
+    // on the root/bones. Legacy emotion names (smile/nod/headshake/…)
+    // keep the motion3-parameter path they had before.
+    performAction(action, duration, opts) {
         if (!action) return false;
-        const act = action.toLowerCase().trim();
-        if (act === 'dance') {
-            return this.dance(duration);
+        const source = opts && opts.source ? opts.source : 'explicit';
+        const canonical = resolveActionName(action);
+        if (canonical) {
+            return this._startAction(canonical, { source, duration });
         }
 
+        const act = action.toLowerCase().trim();
         const ACTION_EMOTIONS = {
             smile: { emotion: 'happy', intensity: 0.85 },
             happy: { emotion: 'happy', intensity: 1.0 },
@@ -2220,7 +2343,6 @@ class CharacterRenderer {
             angry: { emotion: 'angry', intensity: 0.95 },
             surprised: { emotion: 'surprised', intensity: 0.9 },
             thinking: { emotion: 'think', intensity: 0.85 },
-            wave: { emotion: 'happy', intensity: 0.75 },
             nod: { emotion: 'calm', intensity: 0.7 },
             headshake: { emotion: 'skeptical', intensity: 0.75 },
         };
@@ -2232,36 +2354,404 @@ class CharacterRenderer {
         if (!ok) {
             console.log(`[VRM] Action ${act} mapped to emotion ${cfg.emotion} (no motion clip match)`);
         }
-
-        const resetMs = (duration && duration > 0) ? (duration * 1000) : 4000;
-        clearTimeout(this.expressionResetTimer);
-        this.expressionResetTimer = setTimeout(() => {
-            if (!this.speaking) {
-                this._setEmotion('neutral', 1);
-            }
-            this.stopMotion();
-        }, resetMs);
-
         this.lastInteraction = performance.now();
         return true;
+    }
+
+    // ── Action manager ──
+    // One action at a time (a second trigger is dropped, never blended or
+    // popped over the first). Explicit backend actions bypass cooldowns;
+    // emotion-triggered micro-actions never do. All timing runs on
+    // _actionTime (frame dt), so hidden tabs cannot expire cooldowns.
+    _startAction(canonical, opts) {
+        const def = ACTION_DEFS[canonical];
+        if (!def || !this.vrm || !this.vrmGroup) return false;
+        if (this._currentAction || this.dancing) return false;
+        if (canonical === 'backflip' && this.reducedMotion) {
+            console.log('[VRM] backflip skipped (prefers-reduced-motion)');
+            return false;
+        }
+        const source = opts && opts.source ? opts.source : 'explicit';
+        if (!source || source === 'emotion') {
+            if (!tryAcquireAction(this._actionCooldowns, canonical, this._actionTime, def.cooldownSec, false)) return false;
+        } else {
+            tryAcquireAction(this._actionCooldowns, canonical, this._actionTime, def.cooldownSec, true);
+        }
+        if (this.motionPlaying) this.stopMotion();
+
+        const requested = opts && Number.isFinite(opts.duration) && opts.duration > 0 ? opts.duration : null;
+        const state = {
+            name: canonical, def, source,
+            t: 0, phase: 'pending',
+            kind: def.procedural || 'clipPending',
+            dur: def.durationSec || 0,
+            loop: !!(def.clip && (canonical === 'walk' || canonical === 'run')),
+            intensity: opts && Number.isFinite(opts.intensity) ? opts.intensity : 1,
+            clipAction: null, baseQuats: null, prevBob: 0, endT: 0, flipStart: def.flipStartSec || 0, flipDur: def.flipDurSec || 1.15,
+            requestedDuration: requested,
+        };
+        if (state.loop) state.dur = Math.min(8, Math.max(1.5, requested || def.durationSec || 3.5));
+        if (canonical === 'dance') state.dur = Math.min(30, Math.max(2, requested || def.durationSec || 8));
+        this._currentAction = state;
+
+        if (def.emotion) this._setEmotion(def.emotion, def.emotionIntensity);
+        this.lastInteraction = performance.now();
+        console.log(`[VRM] Action ${canonical} (${source}, kind=${state.kind})`);
+
+        if (state.kind !== 'clipPending') state.phase = 'active';
+        if (state.kind === 'clipPending') {
+            this._loadVrmaClip(def.clip, def.stripHipsTranslation).then((clip) => {
+                if (this._currentAction !== state) return;
+                if (clip) this._beginClipAction(state, clip);
+                else this._beginProceduralFallback(state);
+            });
+        } else if (state.kind === 'dance') {
+            this._beginDance(state.dur);
+        } else {
+            this._captureActionBases(state);
+        }
+        return true;
+    }
+
+    _beginProceduralFallback(state) {
+        const fb = state.def.fallback;
+        if (!fb) { this._currentAction = null; return; }
+        state.kind = fb;
+        state.phase = 'active';
+        state.loop = false;
+        state.dur = fb === 'locomotion' ? state.dur
+            : fb === 'hop' ? 0.85
+            : fb === 'backflip' ? (state.flipStart + state.flipDur + 0.35)
+            : fb === 'wave' ? 2.0
+            : fb === 'clap' ? 1.8 : 1.5;
+        this._captureActionBases(state);
+        console.log(`[VRM] Action ${state.name}: clip unavailable, procedural fallback ${fb}`);
+    }
+
+    _beginDance(duration) {
+        this.dancing = true;
+        this.danceTime = 0;
+        this.danceDuration = duration || 8;
+        this.danceHipsBaseY = null;
+    }
+
+    // Base quats for bones the mixer does not drive (arms in the idle clip):
+    // procedural arm poses are applied as base*offset each frame, so they
+    // can neither accumulate nor drift, and release exactly to base.
+    _captureActionBases(state) {
+        this._idleEnsureCache();
+        state.baseQuats = {};
+        const names = ['leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
+        for (const name of names) {
+            const node = this._idleBones?.[name];
+            if (!node) continue;
+            const base = this._idleBaseQuats?.[name];
+            state.baseQuats[name] = base ? base.clone() : node.quaternion.clone();
+        }
+    }
+
+    _getVrmaLoader() {
+        if (!this._vrmaLoader) {
+            const loader = new GLTFLoader();
+            loader.register((parser) => new VRMLoaderPlugin(parser));
+            loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+            this._vrmaLoader = loader;
+        }
+        return this._vrmaLoader;
+    }
+
+    _loadVrmaClip(url, stripHipsTranslation) {
+        const key = `${url}|${stripHipsTranslation ? 'nohips' : 'full'}`;
+        const cached = this._vrmaClipCache.get(key);
+        if (cached) return cached;
+        const promise = this._getVrmaLoader().loadAsync(url)
+            .then((gltf) => {
+                const anims = gltf?.userData?.vrmAnimations;
+                if (!anims || anims.length === 0) throw new Error('no VRM animations');
+                const clip = createVRMAnimationClip(anims[0], this.vrm);
+                if (stripHipsTranslation) {
+                    // March in place: keep the walk cycle, drop root travel.
+                    clip.tracks = clip.tracks.filter((t) => !t.name.endsWith('.position'));
+                }
+                return clip;
+            })
+            .catch((e) => {
+                console.warn(`[VRM] VRMA clip unavailable (${url}), will use procedural fallback:`, e);
+                this._vrmaClipCache.delete(key);
+                return null;
+            });
+        this._vrmaClipCache.set(key, promise);
+        return promise;
+    }
+
+    _beginClipAction(state, clip) {
+        if (!this.mixer) { this._beginProceduralFallback(state); return; }
+        const action = this.mixer.clipAction(clip);
+        this._actionDrivenNodes = new Set();
+        for (const track of clip.tracks) {
+            this._actionDrivenNodes.add(track.name.slice(0, track.name.lastIndexOf('.')));
+        }
+        action.setLoop(state.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+        action.clampWhenFinished = !state.loop;
+        if (state.def.timeScale) action.timeScale = state.def.timeScale;
+        if (this._idleAction) this._idleAction.fadeOut(0.3);
+        action.reset();
+        action.fadeIn(0.3);
+        action.play();
+        state.clipAction = action;
+        state.clip = clip;
+        state.phase = 'active';
+        state.kind = 'clip';
+        if (!state.loop) state.dur = clip.duration / (state.def.timeScale || 1);
+    }
+
+    _onMixerFinished(e) {
+        const state = this._currentAction;
+        if (!state || state.kind !== 'clip' || state.phase !== 'active' || state.loop) return;
+        if (e && e.action && state.clipAction && e.action !== state.clipAction) return;
+        this._finishClipAction(state);
+    }
+
+    _finishClipAction(state) {
+        if (!state || state.phase !== 'active') return;
+        state.phase = 'ending';
+        state.endT = 0;
+        this._beginArmSettle();
+        if (state.clipAction) state.clipAction.fadeOut(0.35);
+        if (this._idleAction) { this._idleAction.reset(); this._idleAction.fadeIn(0.35); this._idleAction.play(); }
+    }
+
+    // After a clip (or the procedural dance) releases the arms, slerp them
+    // from wherever they are back to the authored idle base over 0.35s so
+    // the hand-off is invisible, then leave them exactly at base.
+    _beginArmSettle() {
+        this._idleEnsureCache();
+        const from = {};
+        const names = ['leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
+        for (const name of names) {
+            const node = this._idleBones?.[name];
+            if (node) from[name] = node.quaternion.clone();
+        }
+        this._armSettle = { from, t: 0, dur: 0.35 };
+    }
+
+    _restoreArmBases() {
+        this._idleEnsureCache();
+        for (const name of Object.keys(this._armSettle?.from || {})) {
+            const node = this._idleBones?.[name];
+            const base = this._idleBaseQuats?.[name];
+            if (node && base) node.quaternion.copy(base);
+        }
+    }
+
+    _updateArmSettle(delta) {
+        const settle = this._armSettle;
+        if (!settle) return;
+        settle.t += delta;
+        const p = Math.min(1, settle.t / settle.dur);
+        const eased = this._smoothstep(p);
+        this._idleEnsureCache();
+        for (const name of Object.keys(settle.from)) {
+            const node = this._idleBones?.[name];
+            const base = this._idleBaseQuats?.[name];
+            if (node && base) node.quaternion.slerpQuaternions(settle.from[name], base, eased);
+        }
+        if (p >= 1) {
+            this._restoreArmBases();
+            this._armSettle = null;
+        }
+    }
+
+    _resetRoot() {
+        const r = this._rootBase;
+        if (!r || !this.vrmGroup) return;
+        this.vrmGroup.position.set(r.x, r.y, r.z);
+        this.vrmGroup.rotation.set(r.rx, r.ry, r.rz);
+    }
+
+    _endAction(state) {
+        // Final frame at envelope 0, then exact base restoration.
+        this._applyProceduralAction(state, state.dur);
+        this._resetRoot();
+        if (state.baseQuats) {
+            this._idleEnsureCache();
+            for (const name of Object.keys(state.baseQuats)) {
+                const node = this._idleBones?.[name];
+                if (node) node.quaternion.copy(state.baseQuats[name]);
+            }
+        }
+        if (state.name === 'dance') { this.dancing = false; this.danceHipsBaseY = null; }
+        this._currentAction = null;
+    }
+
+    _applyActionBone(state, name, x, y, z, capturBase) {
+        const node = this._idleBones?.[name];
+        if (!node) return;
+        _idleEuler.set(x, y, z);
+        _idleQuat.setFromEuler(_idleEuler);
+        if (capturBase && state.baseQuats?.[name]) node.quaternion.copy(state.baseQuats[name]);
+        node.quaternion.multiply(_idleQuat);
+    }
+
+    // Procedural action poses, applied after mixer+idle+dance each frame.
+    // Bones the idle clip drives are offset on top (mixer rewrites them
+    // next frame); bones it does not (arms) are set from captured bases.
+    _applyProceduralAction(state, t) {
+        const r = this._rootBase;
+        const kind = state.kind;
+        const dur = state.dur || 1;
+        if (kind === 'clip') {
+            if (state.name === 'backflip') {
+                this.vrmGroup.rotation.x = r.rx + backflipPitchAt(t, state.flipStart, state.flipDur);
+            }
+            if (state.loop) {
+                const loco = state.def.locomotion || {};
+                this.vrmGroup.rotation.y = r.ry + facingYawAt(t, dur, loco.turnRad || 0);
+            }
+            return;
+        }
+        if (kind === 'spin') {
+            this.vrmGroup.rotation.y = r.ry + spinAngleAt(t, dur, this.reducedMotion);
+            return;
+        }
+        if (kind === 'backflip') {
+            this.vrmGroup.rotation.x = r.rx + backflipPitchAt(t, state.flipStart, state.flipDur);
+            this.vrmGroup.position.y = r.y + hopHeightAt(Math.min(Math.max(t - state.flipStart, 0), state.flipDur), state.flipDur) * 0.14 * (this.reducedMotion ? 0 : 1);
+            return;
+        }
+        if (kind === 'hop') {
+            const hgt = hopHeightAt(t, dur) * (this.reducedMotion ? 0.3 : 1);
+            this.vrmGroup.position.y = r.y + hgt * 0.16;
+            const env = smoothEnvelope(t, dur);
+            this._applyActionBone(state, 'leftUpperLeg', -0.45 * env, 0, 0, false);
+            this._applyActionBone(state, 'rightUpperLeg', -0.3 * env, 0, 0, false);
+            this._applyActionBone(state, 'leftLowerLeg', 0.6 * env, 0, 0, false);
+            this._applyActionBone(state, 'rightLowerLeg', 0.45 * env, 0, 0, false);
+            this._applyActionBone(state, 'leftUpperArm', -0.5 * env, 0, -0.25 * env, true);
+            this._applyActionBone(state, 'rightUpperArm', -0.5 * env, 0, 0.25 * env, true);
+            return;
+        }
+        if (kind === 'bow') {
+            const env = smoothEnvelope(t, dur);
+            this._applyActionBone(state, 'spine', 0.38 * env, 0, 0, false);
+            this._applyActionBone(state, 'chest', 0.18 * env, 0, 0, false);
+            this._applyActionBone(state, 'neck', 0.1 * env, 0, 0, false);
+            this._applyActionBone(state, 'head', 0.22 * env, 0, 0, false);
+            this._applyActionBone(state, 'leftUpperArm', 0.12 * env, 0, -0.06 * env, true);
+            this._applyActionBone(state, 'rightUpperArm', 0.12 * env, 0, 0.06 * env, true);
+            return;
+        }
+        if (kind === 'stepback') {
+            const env = smoothEnvelope(t, dur);
+            const k = Math.max(0.5, state.intensity || 1);
+            this.vrmGroup.position.z = r.z - 0.07 * env * k;
+            this.vrmGroup.position.y = r.y + (this.reducedMotion ? 0 : 0.025 * Math.sin(Math.min(1, t / dur) * Math.PI));
+            this._applyActionBone(state, 'spine', -0.06 * env, 0, 0, false);
+            this._applyActionBone(state, 'head', -0.05 * env, 0, 0, false);
+            return;
+        }
+        if (kind === 'wave') {
+            const env = smoothEnvelope(t, dur);
+            this._applyActionBone(state, 'rightShoulder', 0, 0, 0.25 * env, true);
+            this._applyActionBone(state, 'rightUpperArm', -0.15 * env, 0, 2.25 * env, true);
+            this._applyActionBone(state, 'rightLowerArm', 0, 0, (0.3 + 0.28 * Math.sin(t * 11)) * env, true);
+            this._applyActionBone(state, 'head', 0, 0, 0.05 * env, false);
+            return;
+        }
+        if (kind === 'clap') {
+            const env = smoothEnvelope(t, dur);
+            const beat = Math.sin(t * 10);
+            this._applyActionBone(state, 'leftUpperArm', -1.05 * env, 0, 0.35 * env, true);
+            this._applyActionBone(state, 'rightUpperArm', -1.05 * env, 0, -0.35 * env, true);
+            this._applyActionBone(state, 'leftLowerArm', (-0.35 + 0.22 * beat) * env, 0, (-0.3 - 0.18 * beat) * env, true);
+            this._applyActionBone(state, 'rightLowerArm', (-0.35 + 0.22 * beat) * env, 0, (0.3 + 0.18 * beat) * env, true);
+            this._applyActionBone(state, 'head', 0.03 * env, 0, 0, false);
+            return;
+        }
+        if (kind === 'locomotion') {
+            const loco = state.def.locomotion || {};
+            const run = !!loco.run;
+            const freq = run ? 11 : 7.5; // rad/s gait phase
+            const pose = locomotionPoseAt(t * freq, run, this._locoPose);
+            // Envelope to exactly 0 at both ends: gait phase at t=dur is
+            // arbitrary, so without this the legs would pop on release.
+            const amp = (this.reducedMotion ? 0.35 : 1) * smoothEnvelope(t, dur);
+            this._applyActionBone(state, 'leftUpperLeg', pose.leftLegPitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'rightUpperLeg', pose.rightLegPitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'leftLowerLeg', pose.leftKneePitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'rightLowerLeg', pose.rightKneePitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'leftFoot', pose.leftFootPitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'rightFoot', pose.rightFootPitch * amp, 0, 0, false);
+            this._applyActionBone(state, 'leftUpperArm', pose.leftArmPitch * amp, 0, -0.08 * amp, true);
+            this._applyActionBone(state, 'rightUpperArm', pose.rightArmPitch * amp, 0, 0.08 * amp, true);
+            this._applyActionBone(state, 'leftLowerArm', -0.25 * amp, 0, 0, true);
+            this._applyActionBone(state, 'rightLowerArm', -0.25 * amp, 0, 0, true);
+            this._applyActionBone(state, 'spine', 0.07 * amp, 0, 0, false);
+            // Hips bob as a telescoping delta: mixer writes hips Y afresh
+            // every frame, so adding (bob - prevBob) lands exactly back on
+            // the clip pose when the envelope returns to 0 at the end.
+            const hips = this._idleBones?.hips;
+            const bob = pose.bob * amp;
+            if (hips) hips.position.y += bob - state.prevBob;
+            state.prevBob = bob;
+            this.vrmGroup.rotation.y = r.ry + facingYawAt(t, dur, loco.turnRad || 0);
+            return;
+        }
+        // 'dance' is applied by _updateDance; nothing extra here.
+    }
+
+    _updateActions(delta) {
+        this._actionTime += delta;
+        this._updateArmSettle(delta);
+        const state = this._currentAction;
+        if (!state) return;
+        if (state.phase === 'pending') return; // waiting on a clip load; idle keeps playing
+
+        if (state.name === 'dance' && state.kind === 'dance') {
+            if (!this.dancing) {
+                this._beginArmSettle();
+                this._currentAction = null;
+            }
+            return;
+        }
+
+        if (state.phase === 'ending') {
+            state.endT += delta;
+            if (state.endT >= 0.35) {
+                if (state.clipAction) state.clipAction.stop();
+                this._actionDrivenNodes.clear();
+                this._restoreArmBases();
+                this._resetRoot();
+                this._currentAction = null;
+            }
+            return;
+        }
+
+        state.t += delta;
+        if (state.kind === 'clip') {
+            this._applyProceduralAction(state, state.t);
+            // Safety net behind the mixer 'finished' event (one-shots) and
+            // the duration stop (looped walk/run).
+            if ((state.loop && state.t >= state.dur) || (!state.loop && state.t >= state.dur + 0.6)) {
+                this._finishClipAction(state);
+            }
+            return;
+        }
+        if (state.t >= state.dur) {
+            this._endAction(state);
+            return;
+        }
+        this._applyProceduralAction(state, state.t);
     }
 
     // ── Dance Mode ──
     // Drives the 3D humanoid bones rhythmically. The bundled .motion3.json is a
     // Live2D parameter file — applied to VRM blendshapes it produces no visible
     // body motion, so we dance procedurally to guarantee she actually moves.
+    // No MotionPack clip is a dance loop (see ACTION_DEFS in utils.js), so
+    // the procedural dance stays the dance. Routed through _startAction.
     dance(duration) {
-        if (!this.vrm?.humanoid) {
-            console.warn('[VRM] Cannot dance: model not loaded');
-            return false;
-        }
-        this.dancing = true;
-        this.danceTime = 0;
-        this.danceDuration = duration || 8; // seconds
-        this.danceHipsBaseY = null;
-        this._setEmotion('excited', 0.9);
-        this.lastInteraction = performance.now();
-        return true;
+        return this._startAction('dance', { source: 'explicit', duration });
     }
 
     _updateDance(elapsed, delta) {
@@ -2309,11 +2799,11 @@ class CharacterRenderer {
             head.rotation.x = Math.sin(beat) * 0.03;
         }
 
-        // End of dance — return to idle
+        // End of dance — return to idle. The excited emotion decays to
+        // neutral on its own hold timer; _updateActions settles the arms.
         if (this.danceTime >= this.danceDuration) {
             this.dancing = false;
             this.danceHipsBaseY = null;
-            this._setEmotion('neutral', 1);
         }
     }
 
@@ -2329,9 +2819,11 @@ class CharacterRenderer {
     _idleEnsureCache() {
         if (this._idleBones) return;
         const h = this.vrm.humanoid;
-        const names = ['hips', 'spine', 'chest', 'neck', 'head',
+        const names = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
             'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
-            'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
+            'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+            'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg',
+            'leftFoot', 'rightFoot'];
         const bones = {};
         for (const name of names) {
             const node = h.getNormalizedBoneNode(name);
@@ -2352,7 +2844,12 @@ class CharacterRenderer {
     _applyIdleBone(name, x, y, z) {
         const node = this._idleBones?.[name];
         if (!node) return;
-        if (!this._idleDriven.has(node.name)) {
+        // Restore the authored base only on bones nothing is driving right
+        // now: not the idle clip, and not an active action clip (its arms
+        // must read cleanly under the reduced idle sway).
+        const drivenNow = this._idleDriven.has(node.name)
+            || (this._currentAction && this._actionDrivenNodes.has(node.name));
+        if (!drivenNow) {
             const base = this._idleBaseQuats?.[name];
             if (base) node.quaternion.copy(base);
         }
@@ -2396,7 +2893,7 @@ class CharacterRenderer {
         // Reduced motion scales the whole layer to ~0; locomotion (dance or
         // a playing motion3 clip, which overwrite these bones themselves)
         // scales it down so the clip reads cleanly.
-        const locomotion = this.dancing || this.motionPlaying;
+        const locomotion = this.dancing || this.motionPlaying || this._currentAction;
         const scale = this.reducedMotion ? 0
             : locomotion ? IDLE_LOCOMOTION_SCALE
             : this.restMode ? IDLE_REST_SCALE : 1;
@@ -2687,13 +3184,8 @@ class CharacterRenderer {
             this.defaultLookAt.z
         );
 
-        // Also trigger a subtle embarrassed expression if available
-        if (this.vrm.expressionManager) {
-            const hasBlush = this.vrm.expressionManager.expressionMap?.has('blush') ?? false;
-            if (hasBlush) {
-                this.vrm.expressionManager.setValue('blush', 0.3 + secureRand() * 0.2);
-            }
-        }
+        // No blush preset exists on mai.vrm; embarrassment reads through
+        // this gaze aversion plus the shy emotion's posture/gaze offsets.
     }
 
     // ── Cloth/Ribbon Procedural Physics ──
@@ -2880,6 +3372,7 @@ class CharacterRenderer {
             this._updateGaze(delta);              // eyes lead; head spring chases
             this._updateGazeAvoidance(delta);     // gaze avoidance (embarrassment)
             this._updateDance(elapsed, delta);      // absolute while dancing; idle layer scaled down
+            this._updateActions(delta);             // physical actions on top of mixer/idle/dance
 
             this.vrm.humanoid?.update();
             // Update spring bones every frame for smooth hair physics
