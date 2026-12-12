@@ -73,14 +73,22 @@ test('audible chunks reach analyser and destination; muted chunks stay zero gain
     });
 });
 
-test('sentence duration is applied on its first scheduled chunk', async () => {
+test('schedule total equals the sum of scheduled chunk durations', async () => {
     const { player } = loadAudioPlayer();
     const durations = [];
     player.onChunkScheduled = duration => durations.push(duration);
+    // The reported 2.5 s is only a segmentation hint: the phase denominator
+    // is the PCM actually scheduled (2205 samples @ 44.1 kHz = 0.05 s), so it
+    // cannot drift from the audible samples when the two disagree.
     await player._playSmooth(pcmBase64(2205), 44100, false, true, 2.5);
-    assert.deepEqual(durations, [2.5]);
-    assert.equal(player.getKnownDuration(), 2.5);
-    assert.equal(player.getPlayhead(), 0);
+    assert.deepEqual(durations, [0.05]);
+    assert.equal(player.getKnownDuration(), 0.05);
+    assert.equal(player._scheduledSamples, 2205);
+    await player._playSmooth(pcmBase64(2205), 44100, false, true, 2.5);
+    assert.deepEqual(durations, [0.05, 0.1]);
+    assert.equal(player.getKnownDuration(), 0.1);
+    // The fake source advances the context clock to each scheduled start.
+    assert.ok(Math.abs(player.getPlayhead() - 0.05) < 1e-9);
 });
 
 test('binary Int16Array chunks play without base64 decoding', async () => {
@@ -89,7 +97,7 @@ test('binary Int16Array chunks play without base64 decoding', async () => {
     await player._playSmooth(pcm, 16000, false, true, 0.25);
     assert.equal(player.audioContext.sources.length, 1);
     assert.equal(player.audioContext.sources[0].buffer.length, 4);
-    assert.equal(player.getKnownDuration(), 0.25);
+    assert.equal(player.getKnownDuration(), 4 / 16000);
     assert.deepEqual([...player.audioContext.sources[0].buffer.data], [0, 0.5, -0.5, 32767 / 32768]);
 });
 
@@ -160,20 +168,21 @@ test('viseme schedules stay bound to their sentence when PCM is scheduled ahead'
     const second = [{ t0: 0, t1: 1, viseme: 'ee', open: 1 }];
 
     player.queueVisemeSchedule(first);
-    await player._playSmooth(new Int16Array(22050), 44100, false, true, 1.0);
+    await player._playSmooth(new Int16Array(44100), 44100, false, true, 1.0);
     // The next sentence is scheduled while the first is still playing.
     player.queueVisemeSchedule(second);
-    await player._playSmooth(new Int16Array(22050), 44100, false, true, 2.0);
+    await player._playSmooth(new Int16Array(88200), 44100, false, true, 2.0);
 
     player.audioContext.currentTime = 0.25;
     let state = player.getVisemeState();
     assert.equal(state.segments, first);
     assert.ok(Math.abs(state.phase - 0.25) < 1e-9, `expected 0.25, got ${state.phase}`);
+    assert.ok(Math.abs(state.elapsedSeconds - 0.25) < 1e-9);
 
-    player.audioContext.currentTime = 0.75;
+    player.audioContext.currentTime = 1.75;
     state = player.getVisemeState();
     assert.equal(state.segments, second);
-    assert.ok(Math.abs(state.phase - 0.125) < 1e-9, `expected 0.125, got ${state.phase}`);
+    assert.ok(Math.abs(state.phase - 0.375) < 1e-9, `expected 0.375, got ${state.phase}`);
 });
 
 test('a queued schedule splits sentences even when their durations match', async () => {
@@ -196,7 +205,7 @@ test('unmuted visemes follow the audible time; muted mirrors do not', async () =
     const schedule = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
 
     player.queueVisemeSchedule(schedule);
-    await player._playSmooth(new Int16Array(44100), 44100, false, false, 2.0);
+    await player._playSmooth(new Int16Array(88200), 44100, false, false, 2.0);
     player.audioContext.currentTime = 0.35;
     // Audible time is 0.25 after subtracting outputLatency.
     assert.ok(Math.abs(player.getVisemeState().phase - 0.125) < 1e-9);
@@ -204,8 +213,79 @@ test('unmuted visemes follow the audible time; muted mirrors do not', async () =
     const { player: mirror } = loadAudioPlayer({ autoEnd: false });
     mirror.audioContext.outputLatency = 0.1;
     mirror.queueVisemeSchedule(schedule);
-    await mirror._playSmooth(new Int16Array(44100), 44100, false, true, 2.0);
+    await mirror._playSmooth(new Int16Array(88200), 44100, false, true, 2.0);
     mirror.audioContext.currentTime = 0.35;
     // The muted mirror follows the host speakers, not this context's output.
     assert.ok(Math.abs(mirror.getVisemeState().phase - 0.175) < 1e-9);
+});
+
+// The streaming server path reports a growing cumulative duration per chunk
+// (0.2, 0.4, 0.6, ...), not one constant sentence total. That must stay ONE
+// segment with the schedule bound to it — previously every chunk split.
+test('cumulative reported durations stay one sentence segment', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const schedule = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+    player.queueVisemeSchedule(schedule);
+    for (const reported of [0.2, 0.4, 0.6]) {
+        await player._playSmooth(new Int16Array(8820), 44100, false, true, reported);
+    }
+    assert.equal(player._segments.length, 1);
+    assert.equal(player._segments[0].cumulative, true);
+    assert.ok(Math.abs(player._segments[0].duration - 0.6) < 1e-9);
+    assert.ok(Math.abs(player.getKnownDuration() - 0.6) < 1e-9);
+
+    player.audioContext.currentTime = 0.3;
+    const state = player.getVisemeState();
+    assert.equal(state.segments, schedule);
+    assert.ok(Math.abs(state.phase - 0.5) < 1e-9, `expected 0.5, got ${state.phase}`);
+    assert.ok(Math.abs(state.elapsedSeconds - 0.3) < 1e-9);
+});
+
+// Constant-form sentences split once their PCM sum reaches the reported
+// total, even when the next sentence reports the identical duration.
+test('constant-form sentence splits when its PCM sum reaches the reported total', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const first = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+    const second = [{ t0: 0, t1: 1, viseme: 'oh', open: 1 }];
+    player.queueVisemeSchedule(first);
+    await player._playSmooth(new Int16Array(44100), 44100, false, true, 1.0);
+    player.queueVisemeSchedule(second);
+    await player._playSmooth(new Int16Array(44100), 44100, false, true, 1.0);
+    assert.equal(player._segments.length, 2);
+
+    player.audioContext.currentTime = 1.25;
+    const state = player.getVisemeState();
+    assert.equal(state.segments, second);
+    assert.ok(Math.abs(state.phase - 0.25) < 1e-9);
+});
+
+test('per-chunk RMS envelope is computed from the received PCM', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    await player._playSmooth(new Int16Array(160).fill(16384), 16000, false, true, 0);
+    assert.ok(Math.abs(player._pcmWindows[0].rms - 0.5) < 1e-9);
+    await player._playSmooth(new Int16Array(160), 16000, false, true, 0);
+    // The second window is [0.01, 0.02); silence must read exactly 0 so the
+    // mouth envelope can close at utterance end.
+    assert.equal(player._pcmWindows[1].rms, 0);
+});
+
+test('getVisemeState is null between sentences so the mouth can close', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    const schedule = [{ t0: 0, t1: 1, viseme: 'aa', open: 1 }];
+    player.queueVisemeSchedule(schedule);
+    await player._playSmooth(new Int16Array(22050), 44100, false, true, 0.5);
+    player.audioContext.currentTime = 0.6; // past the only segment
+    assert.equal(player.getVisemeState(), null);
+    assert.equal(player.getLevel(), 0);
+});
+
+test('stop resets the scheduled-sample clock for the next utterance', async () => {
+    const { player } = loadAudioPlayer({ autoEnd: false });
+    await player._playSmooth(new Int16Array(4410), 44100, false, true, 0);
+    assert.ok(Math.abs(player.getKnownDuration() - 0.1) < 1e-9);
+    player.stop();
+    assert.equal(player.getKnownDuration(), 0);
+    assert.equal(player._scheduledSamples, 0);
+    await player._playSmooth(new Int16Array(4410), 44100, false, true, 0);
+    assert.ok(Math.abs(player.getKnownDuration() - 0.1) < 1e-9);
 });

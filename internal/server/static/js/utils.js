@@ -169,5 +169,72 @@ function energyGate(value, lo, hi) {
     return t * t * (3 - 2 * t);
 }
 
+// ── Pure timing helpers for procedural idle + lip-sync (character.js/audio.js) ──
+// Frame-rate independent exponential approach. lambda is 1/timeConstant.
+function dampStep(current, target, dt, lambda) {
+    if (!Number.isFinite(current) || !Number.isFinite(target)) return target;
+    if (!(dt > 0) || !(lambda > 0)) return target;
+    const t = 1 - Math.exp(-lambda * dt);
+    return current + (target - current) * t;
+}
+
+// Mouth envelope: fast attack (~30 ms) so lips open with the sound, slower
+// release (~120 ms) so they do not flutter shut between syllables. The time
+// constants are in milliseconds; the step itself is allocation-free.
+function lipEnvelopeStep(current, target, dt, attackMs, releaseMs) {
+    const from = Number.isFinite(current) ? current : 0;
+    const to = Number.isFinite(target) ? target : 0;
+    if (!(dt > 0)) return from;
+    const tauMs = to > from ? attackMs : releaseMs;
+    if (!(tauMs > 0)) return to;
+    const k = 1 - Math.exp(-dt / (tauMs / 1000));
+    return from + (to - from) * k;
+}
+
+// Layered-sine pseudo-noise in [-1, 1] for slow biological drift (breath
+// amplitude, weight sway, arm sway). Deterministic for a given (t, seed) so
+// it can be unit-tested for hard bounds; amplitudes chosen by the caller
+// (character.js constants) keep every offset small.
+function proceduralNoise(t, seed = 0) {
+    const s = (Math.sin(t * 0.9 + seed * 1.7)
+        + 0.55 * Math.sin(t * 1.9 + seed * 3.1)
+        + 0.28 * Math.sin(t * 3.7 + seed * 5.3)) / 1.83;
+    return Math.max(-1, Math.min(1, s));
+}
+
+// One breath cycle: inhale a little faster than exhale, bounded to [-1, 1].
+// `phase` is accumulated by the caller at the (slowly varying) breath rate.
+function breathWave(phase) {
+    const s = Math.sin(phase);
+    const shaped = s >= 0 ? Math.pow(s, 0.85) : -Math.pow(-s, 1.15);
+    const layered = shaped + 0.12 * Math.sin(phase * 2 + 0.5);
+    return Math.max(-1, Math.min(1, layered / 1.12));
+}
+
+// Phase of a viseme schedule on the *audio* clock: elapsed/totalDurations,
+// where both come from scheduled PCM (AudioContext timeline), never from
+// wall-clock arrival times.
+function visemePhaseAtAudioTime(elapsedSec, totalSec) {
+    if (!(totalSec > 0) || !Number.isFinite(elapsedSec)) return 0;
+    return Math.max(0, Math.min(1, elapsedSec / totalSec));
+}
+
+function visemeAtAudioTime(segments, elapsedSec, totalSec) {
+    if (!segments || segments.length === 0 || !(totalSec > 0)) return null;
+    return visemeSegmentAt(segments, visemePhaseAtAudioTime(elapsedSec, totalSec));
+}
+
+// Semi-implicit spring-damper step mutating a reused {pos, vel} state (no
+// allocation). With damping = 2*sqrt(stiffness*mass) the step is critically
+// damped: it approaches the target as fast as possible without overshoot.
+function springStep(state, target, dt, stiffness, damping, mass = 1) {
+    if (!state || !(dt > 0)) return state;
+    const m = mass > 0 ? mass : 1;
+    const accel = (stiffness * (target - state.pos) - damping * state.vel) / m;
+    state.vel += accel * dt;
+    state.pos += state.vel * dt;
+    return state;
+}
+
 // Explicit globals for Codacy cross-file resolution
-Object.assign(window, { escapeHtml, renderMarkdown, debounce, generateId, buildVisemeSchedule, visemeSegmentAt, energyGate });
+Object.assign(window, { escapeHtml, renderMarkdown, debounce, generateId, buildVisemeSchedule, visemeSegmentAt, energyGate, dampStep, lipEnvelopeStep, proceduralNoise, breathWave, visemePhaseAtAudioTime, visemeAtAudioTime, springStep });

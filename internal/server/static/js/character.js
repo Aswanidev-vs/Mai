@@ -13,19 +13,24 @@ const DOUBLE_BLINK_CHANCE = 0.18;    // Slightly less frequent double blinks
 const BLINK_SKIP_THRESHOLD = 0.15;
 const PARTIAL_BLINK_CHANCE = 0.25;    // 25% chance of partial blink (more natural)
 // Advanced lip sync constants (from Airi)
-const LIP_ATTACK = 50;
-const LIP_RELEASE = 30;
+// Mouth openness comes from the PCM RMS envelope (attack ~30 ms so the lips
+// open with the sound, release ~120 ms so they don't flutter between
+// syllables); the viseme schedule only chooses WHICH vowel shape is shown.
+const LIP_ENVELOPE_ATTACK_MS = 30;
+const LIP_ENVELOPE_RELEASE_MS = 120;
 const LIP_CAP = 0.7;
 const LIP_SILENCE_VOL = 0.04;
 const LIP_IDLE_MS = 160;
 const LIP_RELEASE_DURATION_MS = 200; // Smooth crossfade when speech ends (Airi: RELEASE_DURATION_MS)
 const EXPRESSION_RESET_MS = 4000;
 
-// Spring-damper head physics (Airi: stiffness=120, damping=16, mass=1)
-const HEAD_SPRING_STIFFNESS = 120;
-const HEAD_SPRING_DAMPING = 16;
+// Spring-damper head physics, critically damped (ζ = 1): the head follows
+// the eyes as fast as possible without overshoot/oscillation. Eyes lead via
+// the fast fixation target in _updateGaze; the head lags ~0.5 s behind.
+const HEAD_SPRING_STIFFNESS = 55;
 const HEAD_SPRING_MASS = 1;
-const HEAD_SNAP_THRESHOLD = 0.01;   // Snap to target when close enough (Airi)
+const HEAD_SPRING_DAMPING = 2 * Math.sqrt(HEAD_SPRING_STIFFNESS * HEAD_SPRING_MASS);
+const HEAD_SNAP_THRESHOLD = 0.002;  // Snap to target when close enough
 
 // ── Gaze Avoidance (Embarrassment/Uncertainty) ──
 const GAZE_AVOID_DURATION = 1.5;      // How long she looks away (seconds)
@@ -56,11 +61,66 @@ for (let i = 1; i < SACCADE_CPT.length; i++) {
 // "Alive" tuning (Airi-inspired)
 const REST_IDLE_SECONDS = 25;       // time before she slips into a calmer "rest" state
 const WANDER_CHANCE = 0.30;         // chance a gaze shift is a longer "look around the room"
-const IDLE_BEHAVIOR_MIN = 10;       // seconds between occasional idle behaviors
-const IDLE_BEHAVIOR_MAX = 25;
+const IDLE_BEHAVIOR_MIN = 15;       // seconds between occasional idle behaviors
+const IDLE_BEHAVIOR_MAX = 40;
 const BREATH_BASE_RATE = 0.75;      // Base breathing rate (slower = more relaxed)
 const BREATH_VARIANCE = 0.15;       // Random variance in breathing
 const SPONTANEOUS_SMILE_CHANCE = 0.15; // 15% chance to smile during idle check
+
+// ── Procedural idle layer (additive, applied after the mixer each frame) ──
+// Small rotation offsets multiplied onto the normalized bone quaternions the
+// clip produced, so VRMA/motion3 poses still read. Bones the mixer does not
+// drive (arms/shoulders/hands — their VRMA tracks are stripped at load) are
+// first restored to the base quaternion captured from those stripped tracks.
+// Amplitudes are radians / metres and stay deliberately tiny: this is the
+// difference between "standing still" and "standing".
+const IDLE_LOCOMOTION_SCALE = 0.15; // procedural amplitude while dancing / a motion3 clip plays
+const IDLE_REST_SCALE = 0.75;       // calmer, but not frozen, in rest mode
+// Breathing: ~12–16 breaths/min, irregular rate + amplitude, occasional pause.
+const BREATH_RATE_MIN_BPM = 12;
+const BREATH_RATE_MAX_BPM = 16;
+const BREATH_SPINE_PITCH_MAX = 0.018;   // spine pitch at full inhale
+const BREATH_CHEST_PITCH_MAX = 0.013;   // chest pitch (adds to spine)
+const BREATH_SHOULDER_RISE_MAX = 0.009; // clavicle lift on inhale
+const BREATH_PAUSE_CHANCE = 0.08;       // per breath cycle: hold still one cycle
+const BREATH_PAUSE_AMP = 0.12;          // amplitude multiplier during a pause cycle
+const BREATH_AMP_MOD_MIN = 0.45;        // slow noise modulation of depth
+const BREATH_AMP_MOD_MAX = 1.25;
+// Weight shift: hips translate ±1–2 cm every 8–15 s, spine counter-rotates.
+const WEIGHT_SHIFT_X_MAX = 0.016;
+const WEIGHT_SHIFT_MIN_S = 8;
+const WEIGHT_SHIFT_MAX_S = 15;
+const WEIGHT_HIPS_YAW_MAX = 0.016;
+const WEIGHT_HIPS_ROLL_MAX = 0.008;
+const WEIGHT_SPINE_COUNTER_YAW_MAX = 0.012;
+const WEIGHT_CHEST_YAW_MAX = 0.006;
+const WEIGHT_DAMP_LAMBDA = 0.4;         // slow (seconds) shift, never a step
+// Arm life: relaxation + per-arm lagged sway read from the current pose.
+const ARM_RELAX_PITCH = 0.025;          // gentle forward settle of the upper arm
+const ARM_RELAX_DROP_Z = 0.018;         // slight inward drop (mirrored per side)
+const ARM_SWAY_PITCH_MAX = 0.02;
+const ARM_SWAY_ROLL_MAX = 0.015;
+const FOREARM_SWAY_MAX = 0.012;         // secondary, follows the upper arm lagged
+const HAND_SWAY_MAX = 0.006;
+const SHOULDER_SWAY_MAX = 0.006;
+// Arm sway springs: lightly damped so the forearm lags the upper arm.
+const ARM_SPRING_STIFFNESS = 9;
+const ARM_SPRING_DAMPING = 2 * Math.sqrt(ARM_SPRING_STIFFNESS); // near-critical
+const FOREARM_SPRING_STIFFNESS = 6;
+const FOREARM_SPRING_DAMPING = 2 * Math.sqrt(FOREARM_SPRING_STIFFNESS);
+// Posture events through the existing idleBehavior timer
+// (IDLE_BEHAVIOR_MIN/MAX above now span 15–40 s; each event eases over 1–2 s).
+const POSTURE_SHOULDER_ROLL_MAX = 0.03; // shoulder z during a roll event
+const POSTURE_STRETCH_PITCH_MAX = 0.02; // spine/chest lengthening (pitch up)
+const POSTURE_HEAD_TILT_MAX = 0.055;    // head roll during a tilt event
+// Head gaze: eyes lead (fast fixation), head follows critically damped.
+const HEAD_GAZE_YAW_GAIN = 0.22;        // fixation x offset (m) → head yaw (rad)
+const HEAD_GAZE_PITCH_GAIN = 0.16;
+const HEAD_GAZE_YAW_MAX = 0.2;
+const HEAD_GAZE_PITCH_MAX = 0.12;
+const GAZE_AVERT_CHANCE = 0.85;         // chance an expired aversion timer fires on the next saccade
+const GAZE_AVERT_MIN_S = 6;             // min seconds between aversions
+const GAZE_AVERT_MAX_S = 14;
 
 const EMOTION_MAP = {
     happy:     { expression: [{ name: 'happy', value: 0.7 }], blendDuration: 0.4, facialKey: 'happy' },
@@ -97,6 +157,10 @@ const _gazePointer = new THREE.Vector2();
 const _gazeRaycaster = new THREE.Raycaster();
 const _gazePlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
 const _gazeHit = new THREE.Vector3();
+
+// Reused by the procedural idle layer every frame — no per-frame allocation.
+const _idleEuler = new THREE.Euler();
+const _idleQuat = new THREE.Quaternion();
 
 // Frame budget: cap both the pixel ratio and total drawing-buffer pixels. A 4K
 // panel at DPR 2 is 33 megapixels and no avatar needs that.
@@ -240,6 +304,31 @@ class CharacterRenderer {
         this.idleBehaviorTimer = this._rand(IDLE_BEHAVIOR_MIN, IDLE_BEHAVIOR_MAX);
         this.idleBehavior = null;      // { type, t, dur }
         this.idleBehaviorT = 0;
+        this._pendingWeightKick = false; // set by the weightShift idle behavior
+
+        // Procedural idle state (advanced by dt in _updateIdle, never by
+        // absolute elapsed-time formulas, so pauses/hidden tabs can't jump).
+        this._idleBones = null;        // cached normalized nodes, built once
+        this._idleDriven = null;       // Set of node names the mixer drives
+        this._idleBaseQuats = null;    // base quats for non-driven bones
+        this._hipsBasePos = null;      // captured hips position (non-driven)
+        this._breathPhase = secureRand() * Math.PI * 2;
+        this._breathCycle = 0;
+        this._breathPauseLeft = 0;     // cycles (fractional) of breath pause left
+        this._weightX = 0;
+        this._weightTargetX = 0;
+        this._weightTimer = this._rand(WEIGHT_SHIFT_MIN_S, WEIGHT_SHIFT_MAX_S);
+        this._noiseT = secureRand() * 100; // own clock for proceduralNoise seeds
+        this._armSpringL = { pitch: { pos: 0, vel: 0 }, roll: { pos: 0, vel: 0 } };
+        this._armSpringR = { pitch: { pos: 0, vel: 0 }, roll: { pos: 0, vel: 0 } };
+        this._foreSpringL = { pitch: { pos: 0, vel: 0 }, roll: { pos: 0, vel: 0 } };
+        this._foreSpringR = { pitch: { pos: 0, vel: 0 }, roll: { pos: 0, vel: 0 } };
+        this._gazeAvertTimer = this._rand(GAZE_AVERT_MIN_S, GAZE_AVERT_MAX_S);
+        // Last vowel weights actually written, for a per-vowel release fade.
+        this._lipWeights = { aa: 0, ee: 0, ih: 0, oh: 0, ou: 0 };
+        this._lipEnv = 0;
+        this._lipSilentSec = 0;
+        this._springScratch = { pos: 0, vel: 0 };
 
         // Enhanced user responsiveness
         this.lastUserInteractionTime = performance.now();
@@ -285,17 +374,20 @@ class CharacterRenderer {
         return (SACCADE_CPT[SACCADE_CPT.length - 1][1] + secureRand() * SACCADE_STEP) / 1000;
     }
 
-    // Spring-damper physics update (Airi: semi-implicit Euler)
+    // Spring-damper physics update (semi-implicit Euler). Returns a reused
+    // scratch object — callers must read pos/vel before the next call, which
+    // _updateHeadSpring does. No per-frame allocation.
     _springDamper(current, target, velocity, dt) {
-        const accel = (HEAD_SPRING_STIFFNESS * (target - current) - HEAD_SPRING_DAMPING * velocity) / HEAD_SPRING_MASS;
-        velocity += accel * dt;
-        current += velocity * dt;
+        const s = this._springScratch || (this._springScratch = { pos: 0, vel: 0 });
+        s.pos = current;
+        s.vel = velocity;
+        springStep(s, target, dt, HEAD_SPRING_STIFFNESS, HEAD_SPRING_DAMPING, HEAD_SPRING_MASS);
         // Snap to target when close enough
-        if (Math.abs(target - current) < HEAD_SNAP_THRESHOLD && Math.abs(velocity) < HEAD_SNAP_THRESHOLD) {
-            current = target;
-            velocity = 0;
+        if (Math.abs(target - s.pos) < HEAD_SNAP_THRESHOLD && Math.abs(s.vel) < HEAD_SNAP_THRESHOLD) {
+            s.pos = target;
+            s.vel = 0;
         }
-        return { pos: current, vel: velocity };
+        return s;
     }
 
     // Smoothstep: 3t² - 2t³ (Airi lip sync release)
@@ -1022,6 +1114,28 @@ class CharacterRenderer {
                         'rightRingProximal', 'rightRingIntermediate', 'rightRingDistal',
                         'rightLittleProximal', 'rightLittleIntermediate', 'rightLittleDistal',
                     ];
+                    // Procedural-idle bookkeeping, read from the clip itself at
+                    // runtime: which nodes the mixer drives every frame, and
+                    // the base quaternion of each stripped bone (its first
+                    // keyframe — the authored hanging-arm pose). The additive
+                    // idle layer restores stripped bones to this base before
+                    // adding its offsets, so it can neither drift nor impose
+                    // a hardcoded pose on a differently-authored model.
+                    this._idleDriven = new Set();
+                    this._idleBaseQuats = {};
+                    for (const track of clip.tracks) {
+                        this._idleDriven.add(track.name.slice(0, track.name.lastIndexOf('.')));
+                    }
+                    for (const bone of armBones) {
+                        const nodeName = vrm.humanoid.getNormalizedBoneNode(bone)?.name;
+                        if (!nodeName) continue;
+                        const track = clip.tracks.find(t => t.name === `${nodeName}.quaternion`);
+                        if (track && track.values && track.values.length >= 4) {
+                            this._idleBaseQuats[bone] = new THREE.Quaternion(
+                                track.values[0], track.values[1], track.values[2], track.values[3]);
+                        }
+                    }
+
                     // Tracks target the normalized nodes (Normalized_J_Bip_L_Hand.quaternion),
                     // so match on those names — a humanoid bone name never appears in them.
                     const armTrackPrefixes = armBones
@@ -1301,25 +1415,31 @@ class CharacterRenderer {
         }
 
         if (!active) {
-            // Smoothstep release when speech ends (Airi: useMotionUpdatePluginLipSync)
+            // Smoothstep release when speech ends (Airi: useMotionUpdatePluginLipSync).
+            // Each vowel fades from the weight actually written for IT (not one
+            // shared value copied onto every vowel, which popped closed vowels
+            // open), and _updateLipSync runs last among expression writers so
+            // nothing after it can reopen the mouth during the fade.
             if (this.lipSyncRelease.remainingMs > 0) {
                 this.lipSyncRelease.remainingMs = Math.max(0, this.lipSyncRelease.remainingMs - delta * 1000);
                 const blend = this._smoothstep(1 - this.lipSyncRelease.remainingMs / LIP_RELEASE_DURATION_MS);
-                // Crossfade from last forced value to zero (not motion value — that keeps mouth open)
-                const faded = this.lipSyncRelease.lastForcedValue * (1 - blend);
+                const keep = 1 - blend;
                 for (const bs of Object.values(VOWEL_MAP)) {
-                    // lastForcedValue is already the post-scale param value, so
-                    // only fade it — no second 0.7 scale (avoids a mouth snap).
+                    const faded = (this._lipWeights?.[bs] || 0) * keep;
+                    this._lipWeights[bs] = faded;
+                    this.smoothedVowels[bs] = keep > 0 ? faded / 0.7 : 0;
                     this.vrm.expressionManager.setValue(bs, faded);
                 }
-                // Update smoothed vowels to match so next frame is consistent
-                for (const key of Object.keys(this.smoothedVowels)) {
-                    this.smoothedVowels[key] = faded;
+                if (this.lipSyncRelease.remainingMs <= 0) {
+                    this._lipEnv = 0;
+                    this._lipSilentSec = 0;
+                    this.lipSyncRelease.lastForcedValue = 0;
                 }
             } else {
-                // Fully released — snap to zero (don't linger)
+                // Fully released — force closed every frame (don't linger).
                 for (const bs of Object.values(VOWEL_MAP)) {
                     this.smoothedVowels[bs] = 0;
+                    if (this._lipWeights) this._lipWeights[bs] = 0;
                     this.vrm.expressionManager.setValue(bs, 0);
                 }
                 this._lipEnv = 0;
@@ -1338,29 +1458,39 @@ class CharacterRenderer {
         // 1.2 multiplier: compensates at high volumes for natural emphasis.
         const amp = Math.pow(Math.min(rms * 1.2, 1), 0.55);
         if (this._lipEnv === undefined) this._lipEnv = 0;
-        const envRate = amp > this._lipEnv ? LIP_ATTACK : LIP_RELEASE;
-        this._lipEnv += (amp - this._lipEnv) * (1 - Math.exp(-envRate * delta));
+        this._lipEnv = lipEnvelopeStep(this._lipEnv, amp, delta, LIP_ENVELOPE_ATTACK_MS, LIP_ENVELOPE_RELEASE_MS);
         const openness = clamp(this._lipEnv * 1.2, 0, 1);
 
-        // Close the mouth during real silence or after a brief gap. LIP_SILENCE_VOL
-        // (0.04 post-curve) corresponds to near-digital-silence in raw RMS.
-        const now = performance.now();
-        if (amp >= LIP_SILENCE_VOL) this.lipSyncState.lastActiveAt = now;
-        const silent = amp < LIP_SILENCE_VOL || now - this.lipSyncState.lastActiveAt > LIP_IDLE_MS;
+        // Close the mouth during real silence or after a brief gap, measured
+        // in accumulated frame time (the audio clock's own units), not
+        // wall-clock arrival time. LIP_SILENCE_VOL (0.04 post-curve)
+        // corresponds to near-digital-silence in raw RMS.
+        if (amp >= LIP_SILENCE_VOL) this._lipSilentSec = 0;
+        else this._lipSilentSec = (this._lipSilentSec || 0) + delta;
+        const silent = amp < LIP_SILENCE_VOL || this._lipSilentSec > LIP_IDLE_MS / 1000;
 
-        // The viseme schedule only picks WHICH vowel shape to show, not how open.
+        // The viseme schedule only picks WHICH vowel shape to show, not how
+        // open — and it is indexed by AUDIO time (elapsed scheduled PCM /
+        // total scheduled PCM on the AudioContext timeline), never by
+        // wall-clock time since the text arrived.
         let seg = null;
         if (viseme) {
-            seg = visemeSegmentAt(viseme.segments, viseme.phase);
-        } else if (this.visemeSchedule && this.visemeDuration > 0) {
-            const playhead = this.audioPlayer ? this.audioPlayer.getPlayhead() : 0;
-            seg = visemeSegmentAt(this.visemeSchedule, clamp(playhead / this.visemeDuration, 0, 1));
+            seg = visemeAtAudioTime(viseme.segments, viseme.elapsedSeconds, viseme.duration);
+        } else if (this.visemeSchedule && this.visemeSchedule.length > 0) {
+            const total = (this.audioPlayer && typeof this.audioPlayer.getKnownDuration === 'function'
+                ? this.audioPlayer.getKnownDuration() : 0) || this.visemeDuration;
+            const playhead = this.audioPlayer && typeof this.audioPlayer.getPlayhead === 'function'
+                ? this.audioPlayer.getPlayhead() : 0;
+            seg = visemeAtAudioTime(this.visemeSchedule, playhead, total);
         }
         const currentVowel = seg ? Object.keys(VOWEL_MAP).find(k => VOWEL_MAP[k] === seg.viseme) : null;
 
         // Distribute openness to the active vowel (small neutral opening on
         // consonants so the mouth doesn't snap shut between every syllable).
-        const target = { A: 0, E: 0, I: 0, O: 0, U: 0 };
+        if (!this._lipTarget) this._lipTarget = { A: 0, E: 0, I: 0, O: 0, U: 0 };
+        const target = this._lipTarget;
+        target.A = 0; target.E = 0; target.I = 0; target.O = 0; target.U = 0;
+        if (!this._lipWeights) this._lipWeights = { aa: 0, ee: 0, ih: 0, oh: 0, ou: 0 };
         if (!silent) {
             if (currentVowel) {
                 target[currentVowel] = Math.min(LIP_CAP, openness);
@@ -1369,15 +1499,17 @@ class CharacterRenderer {
             }
         }
 
-        // Smooth transitions with attack/release
+        // Smooth transitions with the same attack/release envelope as the
+        // amplitude, so a vowel change crossfades instead of snapping, and
+        // remember the weights written for the utterance-end release.
         let maxWeight = 0;
         for (const key of ['A', 'E', 'I', 'O', 'U']) {
             const bs = VOWEL_MAP[key];
-            const from = this.smoothedVowels[bs];
-            const to = target[key];
-            const rate = 1 - Math.exp(-(to > from ? LIP_ATTACK : LIP_RELEASE) * delta);
-            this.smoothedVowels[bs] = from + (to - from) * rate;
+            this.smoothedVowels[bs] = lipEnvelopeStep(
+                this.smoothedVowels[bs], target[key], delta,
+                LIP_ENVELOPE_ATTACK_MS, LIP_ENVELOPE_RELEASE_MS);
             const weight = (this.smoothedVowels[bs] <= 0.01 ? 0 : this.smoothedVowels[bs]) * 0.7;
+            this._lipWeights[bs] = weight;
             this.vrm.expressionManager.setValue(bs, weight);
             if (weight > maxWeight) maxWeight = weight;
         }
@@ -1506,11 +1638,28 @@ class CharacterRenderer {
         if (!this.vrm?.lookAt) return;
 
         this.gazeTimer += delta;
+        if (this._gazeAvertTimer === undefined) {
+            this._gazeAvertTimer = this._rand(GAZE_AVERT_MIN_S, GAZE_AVERT_MAX_S);
+        }
+        this._gazeAvertTimer -= delta;
         if (this.gazeTimer >= this.nextGazeShift) {
             this.gazeTimer = 0;
             this.nextGazeShift = this._cptSaccadeInterval(); // CPT-distributed
 
-            if (secureRand() < WANDER_CHANCE) {
+            if (this._gazeAvertTimer <= 0 && secureRand() < GAZE_AVERT_CHANCE) {
+                // Brief look-down/away aversion (shy beat), not a room wander:
+                // down and to one side, then the next saccade returns. The
+                // eyes land instantly (fixation is fast below); the head
+                // follows lagged through the critically damped head spring.
+                this._gazeAvertTimer = this._rand(GAZE_AVERT_MIN_S, GAZE_AVERT_MAX_S);
+                const side = secureRand() < 0.5 ? -1 : 1;
+                this.gazePoint.set(
+                    this.defaultLookAt.x + side * this._rand(0.25, 0.5),
+                    this.defaultLookAt.y - this._rand(0.18, 0.34),
+                    this.defaultLookAt.z
+                );
+                this.gazeWander = 1;
+            } else if (secureRand() < WANDER_CHANCE) {
                 // Look around the room (toward desk/books), then back.
                 const side = secureRand() < 0.5 ? -1 : 1;
                 this.gazePoint.set(
@@ -1585,10 +1734,21 @@ class CharacterRenderer {
     _updateHeadSpring(delta) {
         if (!this.vrm?.humanoid) return;
 
-        // Compute target head angles from mouse position
-        const targetYaw = this.mouseX * 0.08;
-        const targetPitch = -this.mouseY * 0.04; // Negate: mouseY is flipped (top=+1), Three.js rot.x positive = down
-        const targetRoll = this.mouseX * 0.02;
+        // The eyes lead: fixationTarget (above) already eased fast toward
+        // the gaze point. The head chases the same target through the
+        // critically damped spring, so a wander/aversion lands in the eyes
+        // first and the head settles after it — never the other way round.
+        // Mouse position still biases the head a little when present.
+        const scale = this.reducedMotion ? 0 : 1;
+        const fixYaw = clamp(
+            (this.fixationTarget.x - this.defaultLookAt.x) * HEAD_GAZE_YAW_GAIN + this.mouseX * 0.03,
+            -HEAD_GAZE_YAW_MAX, HEAD_GAZE_YAW_MAX);
+        const fixPitch = clamp(
+            -(this.fixationTarget.y - this.defaultLookAt.y) * HEAD_GAZE_PITCH_GAIN - this.mouseY * 0.015,
+            -HEAD_GAZE_PITCH_MAX, HEAD_GAZE_PITCH_MAX);
+        const targetYaw = fixYaw * scale;
+        const targetPitch = fixPitch * scale; // Three.js rot.x positive = down
+        const targetRoll = fixYaw * 0.25 * scale;
 
         const s = this.headSpring;
         // Spring-damper on each axis
@@ -1831,12 +1991,16 @@ class CharacterRenderer {
             this.idleBehaviorTimer -= delta;
             if (!this.idleBehavior && this.idleBehaviorTimer <= 0) {
                 this.idleBehaviorTimer = this._rand(IDLE_BEHAVIOR_MIN, IDLE_BEHAVIOR_MAX);
-                // No arm-moving behaviors: a random arm swing reads as a glitch.
-                const behaviorOptions = ['glance', 'adjust', 'breatheDeep', 'headNod', 'shoulderShrug', 'weightShift'];
+                // No arm-swinging behaviors: a random arm swing reads as a glitch.
+                // Posture events (shoulderRoll / spineStretch / headTilt) are
+                // applied by the procedural idle layer from this same timer;
+                // head kinds also feed the posture targets below.
+                const behaviorOptions = ['glance', 'adjust', 'breatheDeep', 'headNod', 'shoulderShrug', 'weightShift', 'shoulderRoll', 'spineStretch', 'headTilt'];
                 const kind = behaviorOptions[Math.floor(secureRand() * behaviorOptions.length)];
-                const durations = { glance: 1.4, adjust: 1.0, breatheDeep: 2.8, headNod: 0.8, shoulderShrug: 1.2, weightShift: 3.2 };
+                const durations = { glance: 1.4, adjust: 1.2, breatheDeep: 2.4, headNod: 1.0, shoulderShrug: 1.4, weightShift: 2.0, shoulderRoll: 1.6, spineStretch: 2.0, headTilt: 1.8 };
                 this.idleBehavior = { kind, dur: durations[kind] };
                 this.idleBehaviorT = 0;
+                this._idleTiltSide = secureRand() < 0.5 ? -1 : 1;
             }
             if (this.idleBehavior) {
                 this.idleBehaviorT += delta;
@@ -1857,15 +2021,16 @@ class CharacterRenderer {
                     case 'shoulderShrug':
                         tr += env * 0.02; // Slight shoulder roll
                         break;
-                    case 'weightShift': {
-                        const hips = this.vrm?.humanoid?.getNormalizedBoneNode('hips');
-                        if (hips) {
-                            if (this.hipsBaseX === null) this.hipsBaseX = hips.position.x;
-                            hips.position.x = this.hipsBaseX + env * 0.022;
-                            if (p >= 1) hips.position.x = this.hipsBaseX;
-                        }
+                    case 'headTilt':
+                        tr += env * POSTURE_HEAD_TILT_MAX * (this._idleTiltSide || 1);
                         break;
-                    }
+                    case 'weightShift':
+                        // The procedural layer owns hips position now (it runs
+                        // after the mixer and restores its own offsets); just
+                        // ask it to pick a fresh side on the next frame.
+                        this._pendingWeightKick = true;
+                        break;
+                    // 'shoulderRoll' / 'spineStretch': procedural layer only.
                 }
                 if (p >= 1) this.idleBehavior = null;
             }
@@ -1933,12 +2098,26 @@ class CharacterRenderer {
     }
 
     setSpeaking(s) {
+        const was = this.speaking;
         this.speaking = s;
         if (s) {
             this.lastInteraction = performance.now();
             this.lipSyncRelease.remainingMs = 0; // Cancel any pending release
+            this._lipSilentSec = 0;
         }
-        if (!s) {
+        if (!s && was) {
+            // Reliable utterance-end close: arm the per-vowel release from
+            // the weights last written, even if no inactive frame ran yet.
+            // (Previously this only worked if an active frame happened to
+            // run immediately before the end.)
+            this.lipSyncRelease.remainingMs = LIP_RELEASE_DURATION_MS;
+            let maxW = 0;
+            if (this._lipWeights) {
+                for (const bs of Object.values(VOWEL_MAP)) {
+                    if ((this._lipWeights[bs] || 0) > maxW) maxW = this._lipWeights[bs];
+                }
+            }
+            this.lipSyncRelease.lastForcedValue = maxW;
             this.visemeSchedule = null;
             this.visemeDuration = 0;
             // Don't reset vowels immediately — let smoothstep release handle fade-out
@@ -2138,75 +2317,191 @@ class CharacterRenderer {
         }
     }
 
-    // ── Enhanced Organic Idle Animation (Airi-style natural movement) ──
-    _updateIdle(elapsed, delta) {
-        if (!this.vrm?.humanoid) return;
+    // ── Procedural Idle Layer ──
+    // Additive small-angle quaternion offsets applied AFTER mixer.update()
+    // (and after _updateMotion3) each frame, so every clip still reads
+    // underneath. Mixer-driven bones were just written by the clip, so the
+    // offset multiplies straight on top. Bones the mixer does not drive
+    // (shoulders/arms/hands — stripped from the VRMA at load) are first
+    // restored to the base quaternion captured from those stripped tracks,
+    // so offsets can never integrate into drift between frames. Bone nodes
+    // and temp quaternions are cached/reused: no per-frame allocation.
+    _idleEnsureCache() {
+        if (this._idleBones) return;
         const h = this.vrm.humanoid;
+        const names = ['hips', 'spine', 'chest', 'neck', 'head',
+            'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
+            'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
+        const bones = {};
+        for (const name of names) {
+            const node = h.getNormalizedBoneNode(name);
+            if (node) bones[name] = node;
+        }
+        this._idleBones = bones;
+        if (!this._idleDriven) this._idleDriven = new Set();
+        if (!this._idleBaseQuats) this._idleBaseQuats = {};
+        // Fallback only (no VRMA base captured): snapshot the current pose.
+        for (const name of names) {
+            const node = bones[name];
+            if (node && !this._idleDriven.has(node.name) && !this._idleBaseQuats[name]) {
+                this._idleBaseQuats[name] = node.quaternion.clone();
+            }
+        }
+    }
 
-        const setIdleRotation = (boneName, x, y, z) => {
-            const node = h.getNormalizedBoneNode(boneName);
-            if (!node) return;
-            node.rotation.x = x;
-            node.rotation.y = y;
-            node.rotation.z = z;
-        };
+    _applyIdleBone(name, x, y, z) {
+        const node = this._idleBones?.[name];
+        if (!node) return;
+        if (!this._idleDriven.has(node.name)) {
+            const base = this._idleBaseQuats?.[name];
+            if (base) node.quaternion.copy(base);
+        }
+        _idleEuler.set(x, y, z);
+        _idleQuat.setFromEuler(_idleEuler);
+        node.quaternion.multiply(_idleQuat);
+    }
 
-        // Initialize breathing phase if needed
-        if (!this.breathPhase) {
-            this.breathPhase = secureRand() * Math.PI * 2;
+    _pickWeightTarget() {
+        const side = secureRand() < 0.5 ? -1 : 1;
+        this._weightTargetX = side * (0.45 + secureRand() * 0.55) * WEIGHT_SHIFT_X_MAX;
+    }
+
+    // Step one arm's lagged springs toward smoothed-noise targets and leave
+    // the result in a reused scratch object (read immediately by the caller).
+    _stepArmSprings(upper, fore, seed, delta, scale) {
+        springStep(upper.pitch,
+            proceduralNoise(this._noiseT * 0.53, seed) * ARM_SWAY_PITCH_MAX * scale,
+            delta, ARM_SPRING_STIFFNESS, ARM_SPRING_DAMPING, 1);
+        springStep(upper.roll,
+            proceduralNoise(this._noiseT * 0.47, seed + 1) * ARM_SWAY_ROLL_MAX * scale,
+            delta, ARM_SPRING_STIFFNESS, ARM_SPRING_DAMPING, 1);
+        springStep(fore.pitch,
+            (-upper.pitch.pos * 0.55 + proceduralNoise(this._noiseT * 0.61, seed + 2) * FOREARM_SWAY_MAX) * scale,
+            delta, FOREARM_SPRING_STIFFNESS, FOREARM_SPRING_DAMPING, 1);
+        springStep(fore.roll,
+            proceduralNoise(this._noiseT * 0.5, seed + 3) * FOREARM_SWAY_MAX * 0.6 * scale,
+            delta, FOREARM_SPRING_STIFFNESS, FOREARM_SPRING_DAMPING, 1);
+        if (!this._armOut) this._armOut = { ux: 0, uz: 0, fx: 0, fz: 0 };
+        this._armOut.ux = upper.pitch.pos;
+        this._armOut.uz = upper.roll.pos;
+        this._armOut.fx = fore.pitch.pos;
+        this._armOut.fz = fore.roll.pos;
+    }
+
+    _updateIdle(elapsed, delta) {
+        if (!this.vrm?.humanoid || !(delta > 0)) return;
+        this._idleEnsureCache();
+        this._noiseT = (this._noiseT || 0) + delta;
+
+        // Reduced motion scales the whole layer to ~0; locomotion (dance or
+        // a playing motion3 clip, which overwrite these bones themselves)
+        // scales it down so the clip reads cleanly.
+        const locomotion = this.dancing || this.motionPlaying;
+        const scale = this.reducedMotion ? 0
+            : locomotion ? IDLE_LOCOMOTION_SCALE
+            : this.restMode ? IDLE_REST_SCALE : 1;
+
+        // Posture-event envelope from the existing idleBehavior timer
+        // (set in _updateLife; lags at most one frame, which is inaudible).
+        let postureKind = null;
+        let postureEnv = 0;
+        if (this.idleBehavior && this.idleBehavior.dur > 0) {
+            postureKind = this.idleBehavior.kind;
+            const p = clamp(this.idleBehaviorT / this.idleBehavior.dur, 0, 1);
+            postureEnv = Math.sin(p * Math.PI);
         }
 
-        // Natural body sway with multiple frequency layers for organic feel
-        const sway = Math.sin(elapsed * 0.12) * Math.sin(elapsed * 0.20) + Math.sin(elapsed * 0.08) * 0.3;
-        const hipsNode = h.getNormalizedBoneNode('hips');
-        if (hipsNode) {
-            if (this.hipsBaseX === null) { this.hipsBaseX = hipsNode.position.x; this.hipsBaseY = hipsNode.position.y; this.hipsBaseZ = hipsNode.position.z; }
-            hipsNode.position.x = this.hipsBaseX + sway * 0.006;
-            hipsNode.rotation.z = sway * 0.004;
+        // Breathing: phase advanced by dt at a slowly varying 12–16/min
+        // rate, depth modulated by slow noise + breathScale, with an
+        // occasional one-cycle pause.
+        const breathRateBpm = BREATH_RATE_MIN_BPM
+            + (proceduralNoise(this._noiseT * 0.11, 3) * 0.5 + 0.5)
+            * (BREATH_RATE_MAX_BPM - BREATH_RATE_MIN_BPM);
+        const prevPhase = this._breathPhase;
+        this._breathPhase += delta * (breathRateBpm * Math.PI * 2 / 60);
+        if (Math.floor(prevPhase / (Math.PI * 2)) !== Math.floor(this._breathPhase / (Math.PI * 2))) {
+            if ((this._breathPauseLeft || 0) > 0) this._breathPauseLeft--;
+            else if (secureRand() < BREATH_PAUSE_CHANCE) this._breathPauseLeft = 1;
+        }
+        let breathAmpMod = BREATH_AMP_MOD_MIN
+            + (proceduralNoise(this._noiseT * 0.07, 7) * 0.5 + 0.5)
+            * (BREATH_AMP_MOD_MAX - BREATH_AMP_MOD_MIN);
+        if ((this._breathPauseLeft || 0) > 0) breathAmpMod *= BREATH_PAUSE_AMP;
+        const breath = breathWave(this._breathPhase);
+        const bAmp = breathAmpMod * (this.breathScale || 1) * scale;
+        const stretch = postureKind === 'spineStretch' ? postureEnv * scale : 0;
+
+        // Weight shift: pick a fresh side every 8–15 s (or on an idleBehavior
+        // kick), then ease there over seconds — a shift, never a step.
+        this._weightTimer -= delta;
+        if (this._weightTimer <= 0 || this._pendingWeightKick) {
+            this._pendingWeightKick = false;
+            this._weightTimer = this._rand(WEIGHT_SHIFT_MIN_S, WEIGHT_SHIFT_MAX_S);
+            this._pickWeightTarget();
+        }
+        this._weightX = dampStep(this._weightX, this._weightTargetX * scale, delta, WEIGHT_DAMP_LAMBDA);
+        const wNorm = clamp(this._weightX / WEIGHT_SHIFT_X_MAX, -1, 1);
+        const hips = this._idleBones.hips;
+        if (hips) {
+            if (this._idleDriven.has(hips.name)) {
+                hips.position.x += this._weightX;
+            } else {
+                if (!this._hipsBasePos) {
+                    this._hipsBasePos = { x: hips.position.x, y: hips.position.y, z: hips.position.z };
+                }
+                hips.position.x = this._hipsBasePos.x + this._weightX;
+            }
         }
 
-        // Enhanced breathing with natural variance and rest mode scaling
-        const b = this.breathScale;
-        const breathRate = BREATH_BASE_RATE + (this.restMode ? -0.15 : 0);
-        const breath = Math.sin(elapsed * breathRate + this.breathPhase);
-        const breath2 = Math.sin(elapsed * breathRate * 1.3 + this.breathPhase + 0.35);
-        const breath3 = Math.sin(elapsed * breathRate * 0.7 + this.breathPhase + 0.7);
-        
-        // Multi-layered breathing for realism (increased amplitude by 20%)
-        const breathAmp = 1.2; // 20% more visible breathing
-        setIdleRotation('spine', (breath * 0.0084 + breath2 * 0.0024 + breath3 * 0.0012) * b * breathAmp, 0, Math.sin(elapsed * 0.12) * 0.001 * b);
-        setIdleRotation('chest', (breath * 0.006 + breath2 * 0.0012) * b * breathAmp, 0, 0);
-        
-        // Subtle shoulder breathing — assigned from a clean base each frame; nothing
-        // else resets these bones, so a per-frame `+=` integrates frame by frame
-        // (unbounded and frame-rate dependent).
-        const leftShoulder = h.getNormalizedBoneNode('leftShoulder');
-        const rightShoulder = h.getNormalizedBoneNode('rightShoulder');
-        if (leftShoulder) leftShoulder.rotation.x = (breath * 0.002) * b;
-        if (rightShoulder) rightShoulder.rotation.x = (breath * 0.002) * b;
+        // Trunk: breath pitch + stretch on spine/chest, weight yaw with the
+        // spine counter-rotating against the hips.
+        this._applyIdleBone('hips',
+            breath * 0.004 * bAmp,
+            wNorm * WEIGHT_HIPS_YAW_MAX,
+            wNorm * WEIGHT_HIPS_ROLL_MAX);
+        this._applyIdleBone('spine',
+            breath * BREATH_SPINE_PITCH_MAX * bAmp - stretch * POSTURE_STRETCH_PITCH_MAX,
+            -wNorm * WEIGHT_SPINE_COUNTER_YAW_MAX,
+            -wNorm * WEIGHT_HIPS_ROLL_MAX * 0.5);
+        this._applyIdleBone('chest',
+            breath * BREATH_CHEST_PITCH_MAX * bAmp - stretch * POSTURE_STRETCH_PITCH_MAX * 0.6,
+            wNorm * WEIGHT_CHEST_YAW_MAX, 0);
 
-        // More natural head movement with layered frequencies
-        const t = elapsed;
-        const headPitch = Math.sin(t * 0.25 + 0.6) * 0.004 + Math.sin(t * 0.5) * 0.002 + Math.sin(t * 0.08) * 0.001;
-        const headYaw = Math.sin(t * 0.18) * 0.006 + Math.sin(t * 0.35) * 0.003 + Math.sin(t * 0.12) * 0.001;
-        const headRoll = Math.sin(t * 0.15 + 1.1) * 0.003 + Math.sin(t * 0.22) * 0.001;
-        setIdleRotation('head', clamp(headPitch, -0.14, 0.14), clamp(headYaw, -0.21, 0.21), clamp(headRoll, -0.09, 0.09));
-        setIdleRotation('neck', clamp(headPitch * 0.4, -0.08, 0.08), clamp(headYaw * 0.4, -0.12, 0.12), clamp(headRoll * 0.3, -0.05, 0.05));
+        // Shoulders: breath rise, slow asymmetric sway, shoulder-roll events.
+        const shoulderRoll = postureKind === 'shoulderRoll' ? postureEnv * POSTURE_SHOULDER_ROLL_MAX * scale : 0;
+        const shoulderPitch = breath * BREATH_SHOULDER_RISE_MAX * bAmp + shoulderRoll;
+        this._applyIdleBone('leftShoulder', shoulderPitch, 0,
+            proceduralNoise(this._noiseT * 0.41, 13) * SHOULDER_SWAY_MAX * scale);
+        this._applyIdleBone('rightShoulder', shoulderPitch, 0,
+            proceduralNoise(this._noiseT * 0.43, 17) * SHOULDER_SWAY_MAX * scale);
 
-        // More natural arm sway with individual variation
-        const leftArmZ = -1.25 + Math.sin(elapsed * 0.15 + 0.5) * 0.006 + Math.sin(elapsed * 0.08) * 0.003;
-        const rightArmZ = 1.25 - Math.sin(elapsed * 0.15 + 0.3) * 0.006 - Math.sin(elapsed * 0.09) * 0.003;
-        setIdleRotation('leftUpperArm', 0.05, 0.05, leftArmZ);
-        setIdleRotation('rightUpperArm', 0.05, -0.05, rightArmZ);
-        setIdleRotation('leftLowerArm', -0.35 + Math.sin(elapsed * 0.2 + 0.7) * 0.006, 0.1, 0);
-        setIdleRotation('rightLowerArm', -0.35 - Math.sin(elapsed * 0.2 + 0.2) * 0.006, -0.1, 0);
-        
-        // Subtle wrist sway for aliveness — assigned, never accumulated, so the
-        // wrist can't keep turning on its own between frames.
-        const leftHand = h.getNormalizedBoneNode('leftHand');
-        const rightHand = h.getNormalizedBoneNode('rightHand');
-        if (leftHand) leftHand.rotation.z = Math.sin(elapsed * 0.3) * 0.002;
-        if (rightHand) rightHand.rotation.z = Math.sin(elapsed * 0.35) * 0.002;
+        // Head micro-motion only: gaze direction itself is owned by
+        // _updateGaze (eyes lead) + the critically damped head spring +
+        // _updateLife emotion posture, all additive on top of this.
+        const headPitchN = proceduralNoise(this._noiseT * 0.31, 41) * 0.004 * scale;
+        const headYawN = proceduralNoise(this._noiseT * 0.27, 43) * 0.005 * scale;
+        const headRollN = proceduralNoise(this._noiseT * 0.23, 47) * 0.003 * scale;
+        this._applyIdleBone('head', headPitchN, headYawN, headRollN);
+        this._applyIdleBone('neck', headPitchN * 0.4, headYawN * 0.4, headRollN * 0.4);
+
+        // Arms: relaxation settle + per-arm lagged sway on top of the pose
+        // the clip/base quaternion already holds (read at runtime, never a
+        // hardcoded arm angle). Forearms follow smaller and later.
+        this._stepArmSprings(this._armSpringL, this._foreSpringL, 11, delta, scale);
+        const armL = this._armOut;
+        this._applyIdleBone('leftUpperArm',
+            ARM_RELAX_PITCH * scale + armL.ux, 0, -ARM_RELAX_DROP_Z * scale - armL.uz);
+        this._applyIdleBone('leftLowerArm', armL.fx, 0, -armL.fz);
+        this._applyIdleBone('leftHand', 0, 0,
+            proceduralNoise(this._noiseT * 0.59, 53) * HAND_SWAY_MAX * scale);
+
+        this._stepArmSprings(this._armSpringR, this._foreSpringR, 23, delta, scale);
+        const armR = this._armOut;
+        this._applyIdleBone('rightUpperArm',
+            ARM_RELAX_PITCH * scale + armR.ux, 0, ARM_RELAX_DROP_Z * scale + armR.uz);
+        this._applyIdleBone('rightLowerArm', armR.fx, 0, armR.fz);
+        this._applyIdleBone('rightHand', 0, 0,
+            proceduralNoise(this._noiseT * 0.57, 59) * HAND_SWAY_MAX * scale);
     }
 
     // ── Procedural Hair Sway ──
@@ -2230,7 +2525,9 @@ class CharacterRenderer {
         // Apply to hair-related bones
         const hairBones = [
             'leftHair', 'rightHair', 'frontHair', 'backHair',
-            'leftLowerArm', 'rightLowerArm', // subtle cloth/hair chain effect
+            // Lower arms deliberately excluded: the procedural idle layer
+            // restores them to base each frame, so an accumulating += here
+            // would fight it (and drift) instead of swaying.
         ];
 
         for (const boneName of hairBones) {
@@ -2573,11 +2870,16 @@ class CharacterRenderer {
         if (this.vrm) {
             this._updateLighting(elapsed);
             if (this.mixer) this.mixer.update(delta);
-            this._updateIdle(elapsed, delta);
-            this._updateLife(delta, elapsed);     // emotion posture + idle + rest (after idle)
-            this._updateGaze(delta);              // gaze last so it owns the lookAt target
+            // Clip layers first (mixer, then motion3 parameters), THEN the
+            // additive procedural idle offsets on top, so clips always read.
+            // Motion3 also moved here (was last) so its mouth writes cannot
+            // reopen the mouth after the lip-sync release has closed it.
+            this._updateMotion3(delta);
+            this._updateIdle(elapsed, delta);     // additive procedural layer
+            this._updateLife(delta, elapsed);     // emotion posture + idleBehavior timer
+            this._updateGaze(delta);              // eyes lead; head spring chases
             this._updateGazeAvoidance(delta);     // gaze avoidance (embarrassment)
-            this._updateDance(elapsed, delta);      // dance overwrites idle/life pose while active
+            this._updateDance(elapsed, delta);      // absolute while dancing; idle layer scaled down
 
             this.vrm.humanoid?.update();
             // Update spring bones every frame for smooth hair physics
@@ -2593,10 +2895,11 @@ class CharacterRenderer {
             this._updateExpressions(delta);
             this._updateMicroExpressions(delta);
             this._updateSpontaneousSmile(delta);
-            this._updateLipSync(delta);
             this._updateSpeechBody(delta, elapsed);
             this._updateSentencePitch(delta);
-            this._updateMotion3(delta);
+            // Lip sync LAST among expression writers: its utterance-end
+            // release/zero is authoritative for the mouth vowels.
+            this._updateLipSync(delta);
 
             this.vrm.expressionManager?.update();
             this.vrm.nodeConstraintManager?.update();
