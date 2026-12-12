@@ -1,126 +1,178 @@
-/* ========================================
-   Mai — Landing Page Interactions
-   Minimal, intentional. No framework needed.
-   ======================================== */
-
+/* Mai — one greeting, one signal family. No framework. */
 (function () {
   'use strict';
 
-  // --- Nav scroll effect ---
-  const nav = document.getElementById('nav');
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var nav = document.getElementById('nav');
+  var toggle = document.getElementById('mobileToggle');
+  var links = document.getElementById('navLinks');
 
-  function onScroll() {
-    if (window.scrollY > 40) {
-      nav.classList.add('scrolled');
-    } else {
-      nav.classList.remove('scrolled');
-    }
+  /* --- Nav --- */
+  function syncNav() {
+    nav.classList.toggle('scrolled', window.scrollY > 8);
+  }
+  window.addEventListener('scroll', syncNav, { passive: true });
+  syncNav();
+
+  function setMenu(open) {
+    links.classList.toggle('is-open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+  }
+  toggle.addEventListener('click', function () {
+    setMenu(!links.classList.contains('is-open'));
+  });
+  links.addEventListener('click', function (event) {
+    if (event.target.closest('a')) setMenu(false);
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') setMenu(false);
+  });
+  window.addEventListener('resize', function () {
+    if (window.innerWidth > 640) setMenu(false);
+  });
+
+  /* --- Wake her: one state machine, reused by ring and transcript --- */
+  var wakeBtn = document.getElementById('wakeBtn');
+  var stage = document.getElementById('stage');
+  var stateLabel = document.getElementById('stateLabel');
+  var youText = document.getElementById('youText');
+  var maiText = document.getElementById('maiText');
+  var transcript = document.querySelector('.transcript');
+  var timers = [];
+  var reply = 'I heard you. I run right here on your machine, so nothing you said left this room. What should I open?';
+
+  function later(fn, ms) {
+    timers.push(setTimeout(fn, ms));
   }
 
-  window.addEventListener('scroll', onScroll, { passive: true });
-  onScroll();
+  function clearTimers() {
+    timers.forEach(clearTimeout);
+    timers = [];
+  }
 
-  // --- Mobile toggle ---
-  const mobileToggle = document.getElementById('mobileToggle');
-  const navLinks = document.querySelector('.nav-links');
-  let mobileOpen = false;
+  function setState(name) {
+    stage.setAttribute('data-state', name);
+    stateLabel.textContent = name;
+    stateLabel.setAttribute('data-live', name);
+    transcript.classList.toggle('is-speaking', name === 'speaking');
+  }
 
-  if (mobileToggle && navLinks) {
-    mobileToggle.addEventListener('click', function () {
-      mobileOpen = !mobileOpen;
-      if (mobileOpen) {
-        navLinks.style.display = 'flex';
-        navLinks.style.flexDirection = 'column';
-        navLinks.style.position = 'absolute';
-        navLinks.style.top = '64px';
-        navLinks.style.left = '0';
-        navLinks.style.right = '0';
-        navLinks.style.background = 'rgba(12, 11, 16, 0.95)';
-        navLinks.style.backdropFilter = 'blur(16px)';
-        navLinks.style.padding = '24px';
-        navLinks.style.gap = '20px';
-        navLinks.style.borderBottom = '1px solid var(--n-800)';
-        navLinks.style.opacity = '0';
-        navLinks.style.transform = 'translateY(-8px)';
-        navLinks.style.transition = 'opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1), transform 0.4s cubic-bezier(0.22, 1, 0.36, 1)';
-        requestAnimationFrame(function () {
-          navLinks.style.opacity = '1';
-          navLinks.style.transform = 'translateY(0)';
-        });
-      } else {
-        navLinks.style.opacity = '0';
-        navLinks.style.transform = 'translateY(-8px)';
-        setTimeout(function () {
-          navLinks.removeAttribute('style');
-        }, 400);
+  function type(text) {
+    maiText.textContent = '';
+    var caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.setAttribute('aria-hidden', 'true');
+    maiText.appendChild(caret);
+    var i = 0;
+    (function step() {
+      if (i >= text.length) {
+        caret.remove();
+        return;
       }
-    });
+      caret.before(document.createTextNode(text.charAt(i)));
+      i += 1;
+      later(step, 26);
+    })();
   }
 
-  // --- Scroll reveal ---
-  function setupReveal() {
-    var els = document.querySelectorAll(
-      '.feature-card, .pipeline-step, .compare-row, .cta-inner, .code-block, .section-header'
-    );
+  function wake() {
+    if (wakeBtn.disabled) return;
+    clearTimers();
+    wakeBtn.disabled = true;
+    wakeBtn.classList.add('is-listening');
+    youText.textContent = '“Mai, are you there?”';
+    maiText.textContent = '';
+    setState('listening');
 
-    els.forEach(function (el) {
-      el.classList.add('reveal');
-    });
-
-    if (!('IntersectionObserver' in window)) {
-      els.forEach(function (el) { el.classList.add('visible'); });
+    if (reduceMotion.matches) {
+      setState('idle');
+      maiText.textContent = reply;
+      wakeBtn.disabled = false;
+      wakeBtn.classList.remove('is-listening');
+      wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
       return;
     }
 
-    var observer = new IntersectionObserver(
-      function (entries) {
-        entries.forEach(function (entry) {
-          if (entry.isIntersecting) {
-            var parent = entry.target.parentElement;
-            var siblings = Array.from(parent.children).filter(function (c) {
-              return c.classList.contains('reveal');
-            });
-            var idx = siblings.indexOf(entry.target);
-            var delay = idx * 80;
+    later(function () {
+      setState('thinking');
+    }, 900);
 
-            setTimeout(function () {
-              entry.target.classList.add('visible');
-            }, delay);
+    later(function () {
+      setState('speaking');
+      type(reply);
+    }, 1800);
 
-            observer.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.08, rootMargin: '0px 0px -60px 0px' }
-    );
+    later(function () {
+      setState('idle');
+      wakeBtn.disabled = false;
+      wakeBtn.classList.remove('is-listening');
+      wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
+    }, 1800 + reply.length * 26 + 1400);
+  }
 
-    els.forEach(function (el) {
-      observer.observe(el);
+  if (wakeBtn && stage && stateLabel && youText && maiText && transcript) {
+    wakeBtn.addEventListener('click', wake);
+  }
+
+  /* --- Copy the setup commands --- */
+  var copyBtn = document.getElementById('copyBtn');
+  var cmdText = document.getElementById('cmdText');
+  var copyTimer;
+
+  function flashCopy(label) {
+    copyBtn.textContent = label;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1800);
+  }
+
+  function fallbackCopy(text) {
+    var field = document.createElement('textarea');
+    field.value = text;
+    field.setAttribute('readonly', '');
+    field.style.position = 'fixed';
+    field.style.opacity = '0';
+    document.body.appendChild(field);
+    field.select();
+    var ok = document.execCommand('copy');
+    field.remove();
+    return ok;
+  }
+
+  if (copyBtn && cmdText) {
+    copyBtn.addEventListener('click', function () {
+      var text = cmdText.textContent.trim();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          function () { flashCopy('Copied'); },
+          function () { flashCopy(fallbackCopy(text) ? 'Copied' : 'Select it'); }
+        );
+      } else {
+        flashCopy(fallbackCopy(text) ? 'Copied' : 'Select it');
+      }
     });
   }
 
-  // --- Smooth anchor scroll ---
-  document.querySelectorAll('a[href^="#"]').forEach(function (a) {
-    a.addEventListener('click', function (e) {
-      var id = a.getAttribute('href');
-      if (id === '#') return;
-      var target = document.querySelector(id);
-      if (target) {
-        e.preventDefault();
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  /* --- One reveal, shared by every section --- */
+  var revealTargets = document.querySelectorAll(
+    '.head, .f, .step, .terminal, .table, .cta-copy, .cta-stage'
+  );
 
-        if (mobileOpen) {
-          mobileOpen = false;
-          navLinks.removeAttribute('style');
-        }
-      }
-    });
-  });
-
-  // --- Init ---
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', setupReveal);
+  if (reduceMotion.matches || !('IntersectionObserver' in window)) {
+    revealTargets.forEach(function (el) { el.classList.add('in'); });
   } else {
-    setupReveal();
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in');
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.1, rootMargin: '0px 0px -40px 0px' });
+
+    revealTargets.forEach(function (el) {
+      el.classList.add('reveal');
+      observer.observe(el);
+    });
   }
 })();
