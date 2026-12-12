@@ -129,6 +129,7 @@ asr:
     weights: "quantized.safetensors"
     tokenizer: ""
     language: "English"
+    accent: "indian-english"
     max_new_tokens: 448
 
   # Nemotron 3.5 (streaming transducer, 40 languages, Hindi supported).

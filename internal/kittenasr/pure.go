@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // PureConfig selects the safetensors checkpoint and prompting options for
@@ -17,6 +18,7 @@ type PureConfig struct {
 	TokenizerDir string // default: <weights dir>/tokenizer, else <weights dir>
 	Reference    string // reference transcript conditioning ("" = audio only)
 	Language     string // force "language X<asr_text>" scaffold; "" = auto-detect
+	Accent       string // set the enriched [Accent='...'] tag (e.g. "indian-english"); "" = model's own
 	MaxNewTokens int    // default 448
 	Debug        bool
 }
@@ -28,6 +30,7 @@ type Pure struct {
 	ids          promptIDs
 	reference    string
 	language     string
+	accent       string
 	maxNewTokens int
 	debug        bool
 }
@@ -54,7 +57,7 @@ func LoadPure(cfg PureConfig) (*Pure, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pure{w: w, tok: tok, reference: cfg.Reference, language: cfg.Language,
+	p := &Pure{w: w, tok: tok, reference: cfg.Reference, language: cfg.Language, accent: cfg.Accent,
 		maxNewTokens: cfg.MaxNewTokens, debug: cfg.Debug}
 	if p.maxNewTokens <= 0 {
 		p.maxNewTokens = 448
@@ -162,6 +165,7 @@ func splitLongAudio(samples []float32) [][]float32 {
 }
 
 func (p *Pure) transcribeChunk(samples []float32) (string, error) {
+	tStart := time.Now()
 	mel := logMel(samples)
 	if len(mel) == 0 {
 		return "", nil
@@ -169,7 +173,7 @@ func (p *Pure) transcribeChunk(samples []float32) (string, error) {
 	audio := p.w.audioFeatures(mel)
 	audioLen := len(audio) / audioOutDim
 	if p.debug {
-		log.Printf("kittenasr(pure): mel=%d audioTokens=%d audioAbsMax=%g", len(mel), audioLen, absMax(audio))
+		log.Printf("kittenasr(pure): mel=%d audioTokens=%d audioAbsMax=%g encoder=%s", len(mel), audioLen, absMax(audio), time.Since(tStart).Round(time.Millisecond))
 	}
 
 	before := p.tok.encode("<|im_start|>system\n" + p.systemPrompt() +
@@ -200,6 +204,7 @@ func (p *Pure) transcribeChunk(samples []float32) (string, error) {
 		}
 	}
 	dec.prefill(embs, len(prompt))
+	tPrefill := time.Since(tStart)
 	hidden := embs[(len(prompt)-1)*textHidden:]
 	next := argmaxLogits(p.w.embed, hidden)
 	var generated []int
@@ -215,8 +220,33 @@ func (p *Pure) transcribeChunk(samples []float32) (string, error) {
 		hidden = dec.step(emb, len(prompt)+len(generated)-1)
 		next = argmaxLogits(p.w.embed, hidden)
 	}
+	if p.debug {
+		genDur := time.Since(tStart) - tPrefill
+		tps := 0.0
+		if genDur > 0 {
+			tps = float64(len(generated)) / genDur.Seconds()
+		}
+		log.Printf("kittenasr(pure): prefill=%s generate=%s tokens=%d (%.1f tok/s) total=%s", tPrefill.Round(time.Millisecond), genDur.Round(time.Millisecond), len(generated), tps, time.Since(tStart).Round(time.Millisecond))
+	}
 	raw := p.tok.decode(generated)
-	return ParseASROutput(raw), nil
+	return applyAccent(ParseASROutput(raw), p.accent), nil
+}
+
+var accentTagRe = regexp.MustCompile(`(?i)\[Accent\s*=\s*('[^']*'|"[^"]*"|[^\]]*)\]`)
+
+// applyAccent sets the enriched transcript's accent tag to accent (e.g.
+// "indian-english"), replacing the model's own tag or appending one when
+// absent. Empty accent leaves the text unchanged. This relabels metadata
+// only; it does not change recognition.
+func applyAccent(s, accent string) string {
+	if accent == "" {
+		return s
+	}
+	tag := "[Accent='" + accent + "']"
+	if accentTagRe.MatchString(s) {
+		return accentTagRe.ReplaceAllString(s, tag)
+	}
+	return strings.TrimSpace(s) + " " + tag
 }
 
 // ParseASROutput strips the model's language scaffold

@@ -51,7 +51,7 @@ func TestPureTranscribesEnglish(t *testing.T) {
 	}
 	weights, tokDir := pureTestWeights(t)
 	samples := pureWav(t)
-	eng, err := LoadPure(PureConfig{WeightsPath: weights, TokenizerDir: tokDir, Debug: true})
+	eng, err := LoadPure(PureConfig{WeightsPath: weights, TokenizerDir: tokDir, Debug: true, Accent: "indian-english"})
 	if err != nil {
 		t.Fatalf("LoadPure: %v", err)
 	}
@@ -64,6 +64,9 @@ func TestPureTranscribesEnglish(t *testing.T) {
 	t.Logf("plain: %q", plain)
 	if !strings.Contains(strings.ToLower(enriched), "nightfall") {
 		t.Fatalf("enriched transcript missing %q: %q", "nightfall", enriched)
+	}
+	if !strings.Contains(enriched, "[Accent='indian-english']") {
+		t.Fatalf("enriched transcript missing indian accent tag: %q", enriched)
 	}
 	if !strings.Contains(strings.ToLower(plain), "nightfall") {
 		t.Fatalf("plain transcript missing %q: %q", "nightfall", plain)
@@ -100,6 +103,21 @@ func TestSplitLongAudioQuietPoint(t *testing.T) {
 	splitAt := len(chunks[0])
 	if splitAt < 29*16000 || splitAt > 31*16000 {
 		t.Fatalf("split at %d (%.2fs), want inside 29-31s gap", splitAt, float64(splitAt)/16000)
+	}
+}
+
+// TestApplyAccent: sets/replaces/appends the enriched accent tag.
+func TestApplyAccent(t *testing.T) {
+	cases := []struct{ in, accent, want string }{
+		{"hello world. [Accent='american-english']", "indian-english", "hello world. [Accent='indian-english']"},
+		{"hello world.", "indian-english", "hello world. [Accent='indian-english']"},
+		{"hello [Accent=\"british-english\"]", "indian-english", "hello [Accent='indian-english']"},
+		{"hello [Accent='american-english']", "", "hello [Accent='american-english']"},
+	}
+	for _, c := range cases {
+		if got := applyAccent(c.in, c.accent); got != c.want {
+			t.Errorf("applyAccent(%q,%q) = %q, want %q", c.in, c.accent, got, c.want)
+		}
 	}
 }
 

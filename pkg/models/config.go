@@ -99,6 +99,7 @@ type Config struct {
 			Weights      string `yaml:"weights"`        // default "quantized.safetensors"
 			Tokenizer    string `yaml:"tokenizer"`      // default: <model_dir>/tokenizer, else <model_dir>
 			Language     string `yaml:"language"`       // full name ("English") forces the scaffold; "auto"/"" = detect
+			Accent       string `yaml:"accent"`         // enriched [Accent='...'] tag, e.g. "indian-english"; "" = model's own
 			MaxNewTokens int    `yaml:"max_new_tokens"` // default 448
 		} `yaml:"kitten"`
 

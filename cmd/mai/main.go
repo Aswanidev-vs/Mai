@@ -426,6 +426,7 @@ func main() {
 			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
 			TokenizerDir: tokDir,
 			Language:     lang,
+			Accent:       cfg.ASR.Kitten.Accent,
 			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
 		})
 	}
