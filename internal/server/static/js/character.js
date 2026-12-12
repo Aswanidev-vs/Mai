@@ -109,7 +109,7 @@ const SHOULDER_SWAY_MAX = 0.006;
 // to facing the thighs, elbows keep a relaxed bend, fingers curl slightly.
 // Without these the hands read as stiff mannequin paddles.
 const PALM_TWIST_FRAC = 0.85;           // fraction of measured palm-inward angle applied
-const PALM_TWIST_MAX = 1.25;            // rad cap on palm twist
+const PALM_TWIST_MAX = 2.2;             // rad cap on palm twist (base-pose palm often faces up-forward diagonal)
 const ELBOW_BEND_L = 0.20;              // relaxed elbow bend, left
 const ELBOW_BEND_R = 0.27;              // right bends a touch more (breaks mirror symmetry)
 const FINGER_CURL_PROX = 0.17;
@@ -2886,6 +2886,27 @@ class CharacterRenderer {
         try {
             const h = this.vrm?.humanoid;
             if (!h) return;
+            // Measure in the clip's base (hanging-arm) pose, not the
+            // normalized T-pose: at load the normalized rig is a T-pose
+            // (identity rotations, arms horizontal), where the palm-twist
+            // angle computes to ~0 and bend/curl axes come out wrong.
+            // Snapshot current quats, apply base quats, measure, restore.
+            const armBoneNames = [];
+            for (const side of ['left', 'right']) {
+                armBoneNames.push(side + 'UpperArm', side + 'LowerArm', side + 'Hand',
+                    side + 'ThumbMetacarpal', side + 'ThumbProximal', side + 'ThumbDistal');
+                for (const fn of ['Index', 'Middle', 'Ring', 'Little']) {
+                    armBoneNames.push(side + fn + 'Proximal', side + fn + 'Intermediate', side + fn + 'Distal');
+                }
+            }
+            const savedQuats = [];
+            for (const name of armBoneNames) {
+                const n = h.getNormalizedBoneNode(name);
+                if (!n) continue;
+                savedQuats.push([n, n.quaternion.clone()]);
+                const base = this._idleBaseQuats?.[name];
+                if (base) n.quaternion.copy(base);
+            }
             this.vrm.scene.updateMatrixWorld(true);
             const V = THREE.Vector3;
             const wp = (n) => n ? n.getWorldPosition(new V()) : null;
@@ -2968,6 +2989,8 @@ class CharacterRenderer {
                     });
                 }
             }
+            for (const [n, q] of savedQuats) n.quaternion.copy(q);
+            this.vrm.scene.updateMatrixWorld(true);
         } catch (e) {
             this._handMeasure = { twist: {}, elbow: {}, fingers: [] };
         }
