@@ -647,6 +647,19 @@ func main() {
 		return ""
 	}
 
+	// The offline decoder runs on its own goroutine (asr_offline_worker.go):
+	// the pipeline goroutine only submits a copy of the buffered utterance and
+	// polls the result per frame, so a multi-second decode no longer stalls
+	// frame intake. Built only when an offline engine is active. The deferred
+	// Stop runs before the deferred DeleteOfflineRecognizer above frees the
+	// recognizer this worker's decode func closes over.
+	var offlineWorker *offlineASRWorker
+	if offlineRecognizer != nil || kittenEngine != nil {
+		offlineWorker = newOfflineASRWorker(decodeOffline, defaultOfflineASRQueueDepth)
+		defer offlineWorker.Stop()
+		log.Printf("[ASR] Decoupled offline decoder worker ready (queue=%d jobs)", defaultOfflineASRQueueDepth)
+	}
+
 	// 4. Initialize TTS
 	usingCustomPocket := cfg.TTS.ActiveModel == "pocket" && cfg.TTS.Pocket.Bundle != ""
 	var tts *sherpa.OfflineTts
@@ -1854,6 +1867,14 @@ func main() {
 	var aecSamples atomic.Uint64
 	var lastASRDropLog time.Time
 
+	// Offline decode in flight on offlineWorker, owned solely by the pipeline
+	// goroutine: set when a job is submitted at a VAD segment end or at the
+	// oversized-buffer force-finalize, cleared when its result is consumed in
+	// runListening or when resetASR abandons the turn.
+	offlinePending := false
+	offlineForced := false
+	offlineGen := uint64(0)
+
 	resetASR := func() {
 		if streaming != nil {
 			streaming.SetEndpointEnabled(false)
@@ -1861,6 +1882,14 @@ func main() {
 		} else if recognizer != nil && asrStream != nil {
 			recognizer.Reset(asrStream)
 		}
+		if offlineWorker != nil {
+			// Bump the generation so a decode still in flight for the
+			// abandoned turn is discarded by the worker and by
+			// pollOfflineASR instead of finalizing the next turn.
+			offlineWorker.Reset()
+		}
+		offlinePending = false
+		offlineForced = false
 		lastText = ""
 		asrGateActive = false
 		asrGateSilenceFrames = 0
@@ -2032,6 +2061,25 @@ func main() {
 		return snap.Text, false
 	}
 
+	// pollOfflineASR mirrors pollASR for the offline worker: it reports the
+	// pending job's decoded text once the worker has finished. current is
+	// false when the submitted generation has been superseded (resetASR
+	// abandoned the turn mid-decode), so the caller can drop its pending
+	// bookkeeping instead of waiting for a result that will be discarded.
+	pollOfflineASR := func() (text string, ready, current bool) {
+		if offlineWorker == nil || !offlinePending {
+			return "", false, false
+		}
+		if offlineWorker.Generation() != offlineGen {
+			return "", false, false
+		}
+		snap := offlineWorker.Snapshot()
+		if snap.Generation != offlineGen || !snap.Ready {
+			return "", false, true
+		}
+		return snap.Text, true, true
+	}
+
 	// Audio callback
 	// runListening: the VAD + ASR + segment-end detection pipeline.
 	// Shared by local mic (in listening state) and browser mic.
@@ -2111,32 +2159,95 @@ func main() {
 				return
 			}
 		} else if offlineRecognizer != nil || kittenEngine != nil {
+			// Offline decode runs on offlineWorker; this goroutine only
+			// submits a copy of the buffered utterance and polls the
+			// result per frame, exactly as pollASR polls the streaming
+			// worker above. A multi-second decode therefore no longer
+			// stalls frame intake at the two sites that used to call
+			// decodeOffline inline.
+			if offlinePending {
+				text, ready, current := pollOfflineASR()
+				switch {
+				case !current:
+					// resetASR bumped the generation (barge-in / TTS
+					// start) while decoding: the job was abandoned.
+					// Fall through and accumulate this frame fresh.
+					offlinePending = false
+					offlineForced = false
+				case !ready:
+					// Still decoding: do not accumulate into the
+					// handed-off buffer (Submit copied it) and do
+					// not drain VAD segments below. Queued segments
+					// are discarded by finalizeTurn's resetVAD when
+					// the result lands.
+					return
+				default:
+					forced := offlineForced
+					offlinePending = false
+					offlineForced = false
+					// Consume exactly once: bump the generation and
+					// clear the snapshot so this result cannot be
+					// delivered again. finalizeTurn -> resetASR
+					// bumps it once more; generation is monotonic,
+					// so that is harmless.
+					offlineWorker.Reset()
+					if forced {
+						// Oversized-buffer force-finalize, preserved
+						// verbatim from the old synchronous site:
+						// route the raw text without finalizeTurn's
+						// cleanup, then clear the turn state.
+						if text != "" {
+							sessionText = text
+							log.Printf("[USER] %s", strings.TrimSpace(sessionText))
+							if agentBridge != nil {
+								go agentBridge.PublishTranscription(sessionText)
+							} else {
+								workerChan <- Task{Text: sessionText, IsReasoning: false}
+							}
+						}
+						sessionSamples = nil
+						sessionText = ""
+						state = StateWakeWord
+					} else {
+						sessionText = text
+						if text != "" {
+							finalizeTurn()
+						} else {
+							// Mirror the old synchronous empty
+							// decode: no finalize, stay listening.
+							// Discard queued VAD segments the drain
+							// loop below would have popped (and
+							// re-decoded as empty) this frame.
+							resetVAD()
+						}
+					}
+					return
+				}
+			}
 			// Safety cap: force finalization if buffer grows too large
 			if len(sessionSamples) >= offlineASRMaxSamples {
 				log.Printf("[ASR] WARNING: Offline buffer exceeded %d samples (%.0fs). Forcing finalization.",
 					offlineASRMaxSamples, offlineASRMaxDuration.Seconds())
 				// Force a VAD end-of-segment to trigger processing
 				// by adding a synthetic silence chunk won't help — instead
-				// just process what we have
-				if len(sessionSamples) > 0 {
-					log.Printf("[ASR] Processing oversized segment with %s...\n", cfg.ASR.ActiveModel)
-					if text := decodeOffline(sessionSamples); text != "" {
-						sessionText = text
-						log.Printf("[USER] %s", strings.TrimSpace(sessionText))
-						if agentBridge != nil {
-							go agentBridge.PublishTranscription(sessionText)
-						} else {
-							workerChan <- Task{Text: sessionText, IsReasoning: false}
-						}
-					}
+				// just process what we have, on the worker. State is
+				// cleared when the result lands (forced-consume above);
+				// it stays Listening until then so this branch keeps
+				// polling per frame.
+				log.Printf("[ASR] Processing oversized segment with %s...\n", cfg.ASR.ActiveModel)
+				if len(sessionSamples) > 0 && offlineWorker != nil {
+					offlineGen = offlineWorker.Submit(sessionSamples)
+					offlinePending = true
+					offlineForced = true
+				} else {
+					sessionText = ""
+					state = StateWakeWord
 				}
 				sessionSamples = nil
-				sessionText = ""
-				state = StateWakeWord
-			} else {
-				sessionSamples = append(sessionSamples, samples...)
-				fmt.Printf("\r[ASR] Listening... (buffered %d samples)", len(sessionSamples))
+				return
 			}
+			sessionSamples = append(sessionSamples, samples...)
+			fmt.Printf("\r[ASR] Listening... (buffered %d samples)", len(sessionSamples))
 		}
 
 		for !vadDetector.IsEmpty() {
@@ -2160,7 +2271,22 @@ func main() {
 				continue
 			} else if offlineRecognizer != nil || kittenEngine != nil {
 				log.Printf("\n[ASR] Processing segment with %s...\n", cfg.ASR.ActiveModel)
-				sessionText = decodeOffline(sessionSamples)
+				if offlineWorker != nil {
+					// Hand the buffered utterance to the decoder worker
+					// and finish this frame. The result is consumed by
+					// the poll at the top of the offline branch on a
+					// later frame, which is where finalizeTurn now runs
+					// for this path. Remaining queued segments stay
+					// queued until then and are discarded by
+					// finalizeTurn's resetVAD.
+					offlineGen = offlineWorker.Submit(sessionSamples)
+					offlinePending = true
+					offlineForced = false
+					sessionSamples = nil
+					log.Println("\n[VAD] End of segment detected.")
+					return
+				}
+				sessionText = ""
 				sessionSamples = nil
 			}
 
@@ -2224,12 +2350,11 @@ func main() {
 				log.Printf("[AUDIO] Panic recovered while processing an audio frame: %v", r)
 			}
 		}()
-		// sherpaMu still matters, but no longer for ordering against the other
-		// audio sources — the pipeline already serialises those. It guards the
-		// sherpa C calls against the *other* goroutines that use them: the
-		// denoiseGate worker drives the speech enhancer's sherpa handles
-		// concurrently, and the offline ASR path in runListening creates and
-		// deletes streams from here.
+		// sherpaMu serialises this goroutine's own sherpa C calls (KWS, VAD)
+		// per frame. The denoiseGate, streaming ASR and offline ASR workers
+		// each own separate sherpa handles on their own goroutines and do not
+		// take this lock — taking it across a decode would block every frame
+		// here and defeat those workers.
 		sherpaMu.Lock()
 		defer sherpaMu.Unlock()
 		reportFrame(len(samples))
