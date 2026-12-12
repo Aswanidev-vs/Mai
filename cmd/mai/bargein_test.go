@@ -107,3 +107,112 @@ func TestBargeIn_UncancelledEchoIsRejectedButInterruptionStillFires(t *testing.T
 	_, residual, loud = measureBargeIn(30, herVoice, 0)
 	assert.False(t, loud, "a converged canceller must leave her voice below the gate (residual %.4f)", residual)
 }
+
+// TestBargeInCandidateBuffer_CapEvictionKeepsTail checks that appending past
+// the cap drops the oldest samples and keeps the newest tail, in order.
+func TestBargeInCandidateBuffer_CapEvictionKeepsTail(t *testing.T) {
+	b := newBargeCandidateBuffer(10)
+	b.Append([]float32{1, 2, 3, 4, 5, 6, 7, 8})
+	b.Append([]float32{9, 10, 11, 12, 13, 14, 15, 16})
+	assert.Equal(t, 10, b.Len())
+	assert.Equal(t,
+		[]float32{7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		b.Take(),
+		"over-cap appends must evict the oldest samples and keep the newest tail")
+}
+
+// TestBargeInCandidateBuffer_SingleOversizedAppend keeps only the tail of one
+// chunk larger than the cap itself.
+func TestBargeInCandidateBuffer_SingleOversizedAppend(t *testing.T) {
+	b := newBargeCandidateBuffer(4)
+	b.Append([]float32{1, 2, 3, 4, 5, 6})
+	assert.Equal(t, []float32{3, 4, 5, 6}, b.Take())
+}
+
+// TestBargeInCandidateBuffer_ClearDiscards checks the candidate-death path:
+// Clear empties the buffer and a later candidate starts from nothing.
+func TestBargeInCandidateBuffer_ClearDiscards(t *testing.T) {
+	b := newBargeCandidateBuffer(100)
+	b.Append([]float32{1, 2, 3})
+	b.Clear()
+	assert.Equal(t, 0, b.Len())
+	assert.Empty(t, b.Take(), "a cleared candidate must seed nothing")
+
+	b.Append([]float32{4, 5})
+	assert.Equal(t, []float32{4, 5}, b.Take())
+}
+
+// TestBargeInCandidateBuffer_TakeOwnership checks confirm semantics: Take
+// empties the buffer, and samples appended afterwards must not overwrite the
+// slice the caller took (the seed handed to ASR stays intact).
+func TestBargeInCandidateBuffer_TakeOwnership(t *testing.T) {
+	b := newBargeCandidateBuffer(100)
+	b.Append([]float32{1, 2, 3})
+	seed := b.Take()
+	assert.Equal(t, []float32{1, 2, 3}, seed)
+	assert.Equal(t, 0, b.Len(), "Take must empty the buffer so audio cannot be seeded twice")
+
+	b.Append([]float32{9, 9, 9, 9})
+	assert.Equal(t, []float32{1, 2, 3}, seed, "later appends must not alias the taken seed")
+	assert.Equal(t, []float32{9, 9, 9, 9}, b.Take())
+}
+
+// TestBargeInCandidateBuffer_EmptyAppendIsNoOp covers the zero-value buffer
+// and empty appends, which the reset branches hit on every quiet frame.
+func TestBargeInCandidateBuffer_EmptyAppendIsNoOp(t *testing.T) {
+	var b bargeCandidateBuffer // zero value: default cap applies
+	b.Append(nil)
+	b.Append([]float32{})
+	assert.Equal(t, 0, b.Len())
+	assert.Empty(t, b.Take())
+	b.Clear() // must not panic on an empty buffer
+	assert.Equal(t, 0, b.Len())
+}
+
+// TestBargeInCandidateBuffer_DefaultCapIsTwoSeconds pins the production cap
+// (32000 samples = 2s at 16kHz) the zero-value path falls back to.
+func TestBargeInCandidateBuffer_DefaultCapIsTwoSeconds(t *testing.T) {
+	assert.Equal(t, 32000, bargeCandidateMaxSamples)
+	b := newBargeCandidateBuffer(bargeCandidateMaxSamples)
+	chunk := make([]float32, 400) // one 25ms frame
+	for i := 0; i < bargeCandidateMaxSamples/400+5; i++ {
+		b.Append(chunk)
+	}
+	assert.Equal(t, bargeCandidateMaxSamples, b.Len())
+}
+
+// TestBargeInLoudThresholdAdaptiveFloor pins the adaptive gate:
+// threshold = max(cfgVal, 3*floor), where cfgVal is the configured
+// BargeInThreshold already scaled by the barge-in margin at the call site.
+func TestBargeInLoudThresholdAdaptiveFloor(t *testing.T) {
+	const cfgVal = 0.008 * 2.5 // BargeInThreshold * bargeInMargin
+
+	cases := []struct {
+		name  string
+		floor float64
+		want  float64
+	}{
+		{"floor unlearnt (0) keeps configured threshold", 0, cfgVal},
+		{"low floor does not lower threshold", 0.001, cfgVal},
+		{"tie at 3*floor == cfgVal", cfgVal / 3, cfgVal},
+		{"high floor wins at 3x", 0.02, 0.06},
+		{"very high floor scales linearly", 0.05, 0.15},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.InDelta(t, tc.want, bargeLoudThreshold(cfgVal, tc.floor), 1e-12)
+		})
+	}
+
+	// Monotonic: a higher learnt floor must never lower the gate.
+	prev := bargeLoudThreshold(cfgVal, 0)
+	for _, floor := range []float64{0.001, 0.005, cfgVal / 3, 0.02, 0.05, 0.1} {
+		got := bargeLoudThreshold(cfgVal, floor)
+		assert.GreaterOrEqual(t, got, prev, "threshold must not decrease as floor rises (floor=%.4f)", floor)
+		prev = got
+	}
+	assert.InDelta(t, 0.3, prev, 1e-12)
+
+	// Both zero (unconfigured threshold, unlearnt floor) stays zero.
+	assert.Equal(t, float64(0), bargeLoudThreshold(0, 0))
+}

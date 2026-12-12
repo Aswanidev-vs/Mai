@@ -61,6 +61,14 @@ import (
 // TestBargeIn_UncancelledEchoIsRejectedButInterruptionStillFires.
 const bargeInEchoMaxDefault = 0.7
 
+// bargeLoudThreshold is the energy gate for barge-in: the residual must clear
+// both the configured threshold (cfgVal, already scaled by bargeInMargin at
+// the call site) and 3x the learned room-noise floor. floor is 0 until
+// learnt, in which case the configured threshold alone applies.
+func bargeLoudThreshold(cfgVal, floor float64) float64 {
+	return math.Max(cfgVal, floor*3)
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -2047,6 +2055,11 @@ func main() {
 	var prosodySamples []float32
 	const prosodyMaxSamples = 16000 * 3 // 3 seconds
 
+	// vadFedPost marks that the current frame was already fed to the VAD by
+	// the post-TTS gate (feedVad), so downstream VAD feeds in the same
+	// frame must not push it a second time (duplicated audio into Silero).
+	var vadFedPost bool
+
 	// resetVAD discards all VAD state for the finished turn: the queued
 	// segments, the circular buffer, and the detector's own internal
 	// speech/silence machine.
@@ -2326,12 +2339,14 @@ func main() {
 		if len(prosodySamples) > prosodyMaxSamples {
 			prosodySamples = prosodySamples[len(prosodySamples)-prosodyMaxSamples:]
 		}
-		vadBuffer.Push(samples)
-		for vadBuffer.Size() >= cfg.VAD.WindowSize {
-			head := vadBuffer.Head()
-			chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
-			vadBuffer.Pop(cfg.VAD.WindowSize)
-			vadDetector.AcceptWaveform(chunk)
+		if !vadFedPost {
+			vadBuffer.Push(samples)
+			for vadBuffer.Size() >= cfg.VAD.WindowSize {
+				head := vadBuffer.Head()
+				chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
+				vadBuffer.Pop(cfg.VAD.WindowSize)
+				vadDetector.AcceptWaveform(chunk)
+			}
 		}
 
 		vadSpeech := !vadDetector.IsEmpty()
@@ -2537,23 +2552,71 @@ func main() {
 	var levelPeak float64
 
 	// TTS is a hard ASR gate. No frame captured while ttsPlaying is set is
-	// queued for ASR, including a frame that triggers barge-in. The trigger is
-	// an energy/echo/denoiser decision and can be wrong; the only way to keep
-	// Mai's own voice out of STT with certainty is to require playback to stop
-	// and the device tail to drain before opening the decoder again.
+	// queued for ASR as it arrives — with one exception: frames that pass
+	// every barge-in gate are retained in bargeCand and seed the next turn
+	// only if the candidate confirms after the full sustain window. The
+	// trigger is an energy/echo/denoiser decision and can be wrong, so
+	// nothing unverified reaches the decoder; but dropping confirmed
+	// interruption audio wholesale used to lose its first syllables.
 	var wasTTSPlaying bool
 	var bargeInFlushed bool
+	// bargeCand buffers AEC-clean residual frames while a barge-in
+	// candidate is active during playback (see bargeCandidateBuffer).
+	// Only frames that passed every gate — warm, loud, not-echo, voiced —
+	// are appended, and the buffer is discarded if the candidate dies.
+	// On confirm it seeds the next listening turn, so the first syllables
+	// of the interruption survive instead of being dropped with the
+	// playback gate.
+	bargeCand := newBargeCandidateBuffer(bargeCandidateMaxSamples)
+	// bargeFloorRMS is the EMA of mic RMS learnt from non-playback frames
+	// (see handleAudioFrame). Barge-in requires the residual to clear both
+	// the configured threshold and 3x this floor, so a noisy room raises the
+	// bar instead of false-triggering. 0 until first learnt.
+	var bargeFloorRMS float64
+	var bargeFloorInit bool
+
+	// feedVad pushes one echo-cancelled frame through the VAD and reports
+	// whether the detector now holds a speech segment. Used as the denoiser's
+	// second opinion in the post-TTS gate; the barge-in block keeps its own
+	// inline drain loop.
+	feedVad := func(clean []float32) bool {
+		vadBuffer.Push(clean)
+		for vadBuffer.Size() >= cfg.VAD.WindowSize {
+			head := vadBuffer.Head()
+			chunk := vadBuffer.Get(head, cfg.VAD.WindowSize)
+			vadBuffer.Pop(cfg.VAD.WindowSize)
+			vadDetector.AcceptWaveform(chunk)
+		}
+		return !vadDetector.IsEmpty()
+	}
 
 	// beginBargeInTurn clears the abandoned ASR generation and arms the next
-	// listening turn. It deliberately submits no audio: the first words of an
-	// interruption are lost, but no unverified TTS frame can enter ASR.
-	beginBargeInTurn := func() {
+	// listening turn, seeding it with seed: the candidate buffer's gated
+	// residual frames. No unverified TTS frame can enter ASR — every sample
+	// in seed passed the warm/loud/echo/voiced gates and held for the full
+	// sustain window before this runs. streaming.Submit copies each chunk,
+	// so slicing seed here is safe even though the caller drops its
+	// reference right after; the offline path copies into sessionSamples.
+	beginBargeInTurn := func(seed []float32) {
 		resetASR()
 		state = StateListening
 		streaming.SetEndpointEnabled(true)
 		sessionText = ""
 		lastVoiceAt = time.Now()
 		turnStartedAt = time.Time{}
+		if len(seed) > 0 {
+			if streaming != nil {
+				for i := 0; i < len(seed); i += 400 {
+					end := i + 400
+					if end > len(seed) {
+						end = len(seed)
+					}
+					streaming.Submit(seed[i:end])
+				}
+			} else {
+				sessionSamples = append([]float32(nil), seed...)
+			}
+		}
 	}
 
 	// handleAudioFrame processes one audio frame.
@@ -2579,6 +2642,7 @@ func main() {
 		// here and defeat those workers.
 		sherpaMu.Lock()
 		defer sherpaMu.Unlock()
+		vadFedPost = false // per-frame: post-TTS gate may set this below
 		reportFrame(len(samples))
 		if startupTTSActive.Load() {
 			// "System ready" shortened the startup window enough to overlap
@@ -2618,6 +2682,18 @@ func main() {
 			}
 		}
 
+		// Learn the room noise floor for the adaptive barge-in threshold.
+		// Only non-playback, non-post-TTS frames count, so Mai's own voice
+		// never raises it; the EMA also decays toward rms when rms < floor.
+		if !playing && !postTTS && rms > 0 {
+			if !bargeFloorInit {
+				bargeFloorRMS = rms
+				bargeFloorInit = true
+			} else {
+				bargeFloorRMS += 0.02 * (rms - bargeFloorRMS)
+			}
+		}
+
 		// Playback is a hard ASR gate. Every frame while ttsPlaying is set is
 		// handled by the echo/barge-in block below and never reaches ASR by
 		// default. Do not flush a residual ring when playback ends: whatever
@@ -2630,6 +2706,16 @@ func main() {
 		} else if !playing && wasTTSPlaying {
 			wasTTSPlaying = false
 			bargeInFlushed = false
+			// Playback has drained. A confirmed barge-in kept adaptation
+			// frozen through the drain (see the confirm site below); now
+			// unfreeze so the canceller relearns normally. Also discard
+			// any unconfirmed candidate audio: playback ending without a
+			// confirm killed that candidate, and its samples must not
+			// seed a later, unrelated barge-in.
+			if echoCanceller != nil {
+				echoCanceller.SetAdaptationFrozen(false)
+			}
+			bargeCand.Clear()
 			resetVAD()
 			if state == StateListening {
 				streaming.SetEndpointEnabled(true)
@@ -2683,7 +2769,7 @@ func main() {
 				vadSpeech := !vadDetector.IsEmpty()
 
 				warm := time.Since(time.Unix(0, ttsStartedNano.Load())) > bargeInWarmup
-				loud := crms > cfg.Audio.BargeInThreshold*bargeInMargin
+				loud := crms > bargeLoudThreshold(cfg.Audio.BargeInThreshold*bargeInMargin, bargeFloorRMS)
 				// The coherence scan costs ~1.6M multiply-adds, so it only runs
 				// once the cheap energy gate has already fired.
 				var coherence float64
@@ -2705,28 +2791,56 @@ func main() {
 				voiced := (denoiser.HaveVerdict() && denoiser.Speech()) || vadSpeech
 				// No frame is queued for ASR here, not even one that looks
 				// voiced: the burst is only a candidate until the sustain gate
-				// confirms it below. This is the e7ec0fb guarantee that kept
-				// Mai's own TTS out of STT.
+				// confirms it below. Passing frames are buffered in bargeCand
+				// and seeded into the next turn only on confirm; a candidate
+				// that dies discards them. That keeps the e7ec0fb guarantee
+				// (Mai's own TTS out of STT) without losing the interruption's
+				// first syllables.
 				if !cfg.Audio.BargeInEnabled {
 					return
 				}
 				switch {
 				case !warm || !loud:
+					// Candidate died (or never started): discard any buffered
+					// candidate audio and unfreeze adaptation. The same two
+					// lines appear in every reset branch below.
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 				case !notEcho:
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 					if rateLimit(&bargeLogNano, 4*time.Second) {
 						log.Printf("[BARGE-IN] Echo suppressed (residual RMS=%.4f, %.0f%% reference correlation).", crms, coherence*100)
 					}
 				case !voiced:
 					bargeStartNano.Store(0)
+					bargeCand.Clear()
+					if echoCanceller != nil {
+						echoCanceller.SetAdaptationFrozen(false)
+					}
 					if rateLimit(&bargeLogNano, 4*time.Second) {
 						log.Printf("[BARGE-IN] Stationary noise ignored in residual (RMS=%.4f).", crms)
 					}
 				default:
+					// Buffer before the sustain check so the confirming
+					// frame is part of the seed, not dropped with it.
+					bargeCand.Append(clean)
 					start := bargeStartNano.Load()
 					if start == 0 {
 						bargeStartNano.Store(time.Now().UnixNano())
+						// Freeze adaptation for the candidate's lifetime:
+						// near-end speech must not be learned as echo.
+						// Unfrozen when the candidate dies (reset branches
+						// above) or, on confirm, after playback drains.
+						if echoCanceller != nil {
+							echoCanceller.SetAdaptationFrozen(true)
+						}
 					} else if held := time.Since(time.Unix(0, start)); held >= bargeInSustain {
 						// The manager does not own the duplex state yet — this
 						// branch only runs while ttsPlaying is set, so reporting
@@ -2754,12 +2868,20 @@ func main() {
 						if interruptCurrent != nil {
 							interruptCurrent()
 						}
-						echoCanceller.Reset()
+						// No Reset() here: adaptation stays frozen through
+						// the playback drain so the tail of the interruption
+						// is not learned as echo. The playback-end toggle
+						// above unfreezes once playback has drained.
 						sessionSamples = nil
-						// Stop the reply, but do not hand this frame to ASR.
-						// The barge gate can false-positive on Mai's echo;
-						// capture resumes only after playback has drained.
-						beginBargeInTurn()
+						// Stop the reply and seed the new turn with the
+						// buffered candidate audio (Take clears the buffer,
+						// so it cannot be seeded twice). The seed is
+						// AEC-clean residual that passed every gate and held
+						// for the full sustain window, so handing it to ASR
+						// does not reopen the TTS leak the gate prevents;
+						// later frames still wait for the drain
+						// (bargeInFlushed below).
+						beginBargeInTurn(bargeCand.Take())
 						bargeInFlushed = true
 						return
 					}
@@ -2788,6 +2910,12 @@ func main() {
 				if denoiser != nil {
 					denoiser.Feed(clean, true)
 				}
+				// VAD second opinion on the residual, mirroring the barge-in
+				// block: the denoiser can misjudge a quiet syllable, so its
+				// non-speech verdict below only drops the frame if the VAD
+				// also has no speech segment.
+				vadSpeechPost := feedVad(clean)
+				vadFedPost = true
 				// Restore the e7ec0fb post-TTS gate: the residual itself must
 				// clear the speech threshold. Letting a loud raw mic override
 				// a quiet residual is exactly how TTS reverb slipped through.
@@ -2800,8 +2928,9 @@ func main() {
 				}
 				// Above the threshold, but a stationary drone clears the
 				// threshold while carrying no words — so the enhancer must also
-				// agree that this is speech before it reaches ASR.
-				if denoiser.HaveVerdict() && !denoiser.Speech() {
+				// agree that this is speech before it reaches ASR, unless the
+				// VAD (second opinion) has a speech segment in the residual.
+				if denoiser.HaveVerdict() && !denoiser.Speech() && !vadSpeechPost {
 					return
 				}
 				// Residual above threshold — genuine speech, fall through.
@@ -2837,13 +2966,17 @@ func main() {
 			inFollowUpWindow := time.Since(lastResponseTime) < 15*time.Second
 			lastResponseMu.Unlock()
 			if inFollowUpWindow {
-				vadBuffer.Push(samples)
 				var lastChunk []float32
-				for vadBuffer.Size() >= cfg.VAD.WindowSize {
-					head := vadBuffer.Head()
-					lastChunk = vadBuffer.Get(head, cfg.VAD.WindowSize)
-					vadBuffer.Pop(cfg.VAD.WindowSize)
-					vadDetector.AcceptWaveform(lastChunk)
+				if vadFedPost {
+					lastChunk = samples
+				} else {
+					vadBuffer.Push(samples)
+					for vadBuffer.Size() >= cfg.VAD.WindowSize {
+						head := vadBuffer.Head()
+						lastChunk = vadBuffer.Get(head, cfg.VAD.WindowSize)
+						vadBuffer.Pop(cfg.VAD.WindowSize)
+						vadDetector.AcceptWaveform(lastChunk)
+					}
 				}
 
 				if !vadDetector.IsEmpty() {
