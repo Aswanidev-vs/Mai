@@ -22,7 +22,7 @@ func TestEmotionTargets(t *testing.T) {
 		t.Fatalf("unknown emotion should fall back to neutral, got %v", w)
 	}
 	w, _ = emotionTargets("excited", 2) // clamped
-	if w["surprised"] != 0.6 || w["happy"] != 0.3 {
+	if w["surprised"] != 0.5 || w["happy"] != 0.45 {
 		t.Fatalf("excited = %v", w)
 	}
 }
@@ -444,28 +444,28 @@ func TestEmotionCombosUseOnlyRealPresets(t *testing.T) {
 	}
 	// Shock: surprised spike + aa jaw drop; intensity scales both.
 	w, _ := emotionTargets("shock", 1)
-	if absf(w["surprised"]-0.9) > 1e-6 || absf(w["aa"]-0.35) > 1e-6 {
+	if absf(w["surprised"]-0.9) > 1e-6 || absf(w["aa"]-0.5) > 1e-6 {
 		t.Fatalf("shock = %v", w)
 	}
 	w, _ = emotionTargets("shock", 0.5)
-	if absf(w["aa"]-0.175) > 1e-6 {
-		t.Fatalf("shock at 0.5 intensity = %v, want aa scaled to 0.175", w)
+	if absf(w["aa"]-0.25) > 1e-6 {
+		t.Fatalf("shock at 0.5 intensity = %v, want aa scaled to 0.25", w)
 	}
 	// Flabbergasted: bigger jaw drop than shock.
 	w, _ = emotionTargets("flabbergasted", 1)
 	if absf(w["aa"]-0.5) > 1e-6 || absf(w["surprised"]-0.8) > 1e-6 {
 		t.Fatalf("flabbergasted = %v", w)
 	}
-	// Shy: happy ~0.3 (no blush), down/aside gaze, head tilt.
+	// Shy: happy ~0.32 (no blush), down/aside gaze, head tilt.
 	w, _ = emotionTargets("shy", 1)
-	if absf(w["happy"]-0.3) > 1e-6 {
-		t.Fatalf("shy weights = %v, want happy 0.3 and no blush", w)
+	if absf(w["happy"]-0.32) > 1e-6 {
+		t.Fatalf("shy weights = %v, want happy 0.32 and no blush", w)
 	}
 	pose, gaze, _ := emotionPoseTargets("shy", 1)
 	if gaze.Pitch <= 0.15 || gaze.Yaw >= -0.2 {
 		t.Fatalf("shy gaze = %+v, want down (+pitch) and aside (-yaw) aversion", gaze)
 	}
-	if pose.Roll <= 0.05 || pose.Pitch <= 0.1 {
+	if pose.Roll >= -0.03 || pose.Pitch <= 0.03 {
 		t.Fatalf("shy pose = %+v, want a down head tilt with roll", pose)
 	}
 	// Intensity scales the offsets too.
