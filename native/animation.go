@@ -321,6 +321,15 @@ func (r *renderer) poseCharacter(dt float32) {
 		if r.blink != nil {
 			w = r.blink.update(dt)
 		}
+		if r.companion != nil {
+			// Wide-eyed emotions (shock) suppress blink curves; shy/
+			// skeptical hold a partial squint. Both are approached with the
+			// emotion blend so they track its decay.
+			w *= 1 - r.companion.emo.suppressCur
+			if r.companion.emo.squintCur > w {
+				w = r.companion.emo.squintCur
+			}
+		}
 		d.setExpression("blink", w)
 		d.blendMorphs()
 	}

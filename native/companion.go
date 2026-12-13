@@ -11,65 +11,58 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/user/mai/internal/vrmanim"
 )
 
-// emotionSpec is one backend emotion's expression recipe, mirrored from the
-// browser overlay's EMOTION_MAP so the native companion and the web UI agree.
-// Beyond the morph weights it carries the head/gaze/spine offsets that sell
-// the emotion when the model has no preset for it: mai.vrm's presets are
-// ONLY happy, angry, sad, relaxed, surprised, aa/ih/ou/ee/oh,
-// blink/blinkLeft/blinkRight and neutral — there is no blush, think or
-// lookUp preset (the browser map references those names; they silently do
-// nothing there), so shy/thinking/skeptical are built here from the presets
-// that exist plus gaze aversion, head tilt and lean offsets.
+// emotionSpec is one backend emotion's expression recipe. The table itself
+// lives in internal/vrmanim (the single source of truth shared with the
+// browser overlay, which generates its copy from the same data); what
+// remains here is the native field layout. Beyond the morph weights it
+// carries the head/gaze/spine offsets that sell the emotion when the model
+// has no preset for it: mai.vrm's presets are ONLY happy, angry, sad,
+// relaxed, surprised, aa/ih/ou/ee/oh, blink/blinkLeft/blinkRight and
+// neutral — there is no blush, think or lookUp preset — so shy/thinking/
+// skeptical are built from the presets that exist plus gaze aversion, head
+// tilt and lean offsets. BlinkSuppress scales blink curves down while the
+// emotion is active (wide-eyed shock); Squint is a baseline partial lid
+// closure while active (shy/skeptical).
 type emotionSpec struct {
-	weights map[string]float32
-	blend   float32 // crossfade seconds (rate = 1/blend)
-	hold    float32 // seconds before relaxing to neutral (0 = default 4)
-	pose    euler   // head offset added in apply (pitch + = down/fold)
-	gaze    euler   // gaze-target offset added in trackGaze (pitch + = down)
-	lean    float32 // spine+chest pitch (+ folds forward, - recoils back)
+	weights       map[string]float32
+	blend         float32 // crossfade seconds (rate = 1/blend)
+	hold          float32 // seconds before relaxing to neutral (0 = default 4)
+	pose          euler   // head offset added in apply (pitch + = down/fold)
+	gaze          euler   // gaze-target offset added in trackGaze (pitch + = down)
+	lean          float32 // spine+chest pitch (+ folds forward, - recoils back)
+	blinkSuppress float32
+	squint        float32
 }
 
-var emotionSpecs = map[string]emotionSpec{
-	"happy":      {weights: map[string]float32{"happy": 0.7}, blend: 0.4, pose: euler{Pitch: 0.02, Roll: 0.03}},
-	"sad":        {weights: map[string]float32{"sad": 0.65}, blend: 0.5, pose: euler{Pitch: 0.12, Roll: 0.03}, gaze: euler{Pitch: 0.10}, lean: 0.04},
-	"angry":      {weights: map[string]float32{"angry": 0.65}, blend: 0.3, pose: euler{Pitch: 0.05, Yaw: 0.03}, gaze: euler{Pitch: -0.03}, lean: 0.04},
-	"surprised":  {weights: map[string]float32{"surprised": 0.75, "aa": 0.12}, blend: 0.15, hold: 2.5, pose: euler{Pitch: -0.05}},
-	"neutral":    {weights: map[string]float32{"neutral": 1.0}, blend: 0.6},
-	"relaxed":    {weights: map[string]float32{"relaxed": 0.6}, blend: 0.5, pose: euler{Pitch: 0.04}, gaze: euler{Pitch: 0.05}},
-	"calm":       {weights: map[string]float32{"neutral": 1.0}, blend: 0.7},
-	"stressed":   {weights: map[string]float32{"angry": 0.5}, blend: 0.35, pose: euler{Pitch: 0.08}, gaze: euler{Pitch: 0.10}, lean: 0.05},
-	"excited":    {weights: map[string]float32{"surprised": 0.6, "happy": 0.3, "aa": 0.12}, blend: 0.2, hold: 3, pose: euler{Pitch: -0.04, Roll: 0.04}, gaze: euler{Pitch: -0.05}},
-	"frustrated": {weights: map[string]float32{"angry": 0.55, "sad": 0.12}, blend: 0.35, pose: euler{Pitch: 0.12, Yaw: -0.06}, gaze: euler{Pitch: 0.06}, lean: 0.06},
-	"tease":      {weights: map[string]float32{"happy": 0.38}, blend: 0.3, pose: euler{Pitch: -0.03, Yaw: -0.06, Roll: 0.09}, gaze: euler{Yaw: 0.12}},
-	// Shy: the browser map's blush:0.5 targets a preset mai.vrm does not
-	// have, so shy is happy~0.3 plus a down/aside gaze aversion and a head
-	// tilt instead — no blush weight is emitted.
-	"shy":       {weights: map[string]float32{"happy": 0.3}, blend: 0.35, hold: 6, pose: euler{Pitch: 0.14, Yaw: -0.16, Roll: 0.10}, gaze: euler{Pitch: 0.20, Yaw: -0.26}, lean: 0.03},
-	"touched":   {weights: map[string]float32{"happy": 0.45, "relaxed": 0.2}, blend: 0.4, hold: 5, pose: euler{Pitch: 0.10, Roll: 0.06}, gaze: euler{Pitch: 0.08}, lean: 0.03},
-	"skeptical": {weights: map[string]float32{"surprised": 0.2}, blend: 0.3, pose: euler{Pitch: -0.03, Yaw: 0.08, Roll: -0.07}, gaze: euler{Pitch: -0.05, Yaw: -0.16}},
-	// Shock is a spike: fast in, big jaw drop, gone in ~1.4 s.
-	"shock": {weights: map[string]float32{"surprised": 0.9, "aa": 0.35}, blend: 0.12, hold: 1.4, pose: euler{Pitch: -0.06}, lean: -0.03},
-	// Flabbergasted holds the jaw drop with a visible recoil/lean-back.
-	"flabbergasted": {weights: map[string]float32{"surprised": 0.8, "aa": 0.5}, blend: 0.18, hold: 2.5, pose: euler{Pitch: -0.12, Yaw: 0.05}, gaze: euler{Pitch: -0.08}, lean: -0.07},
-	// Thinking looks UP (the browser's missing lookUp preset); the periodic
-	// down-aversion layered in trackGaze still fires on top of this.
-	"think":    {weights: map[string]float32{"neutral": 0.85}, blend: 0.5, pose: euler{Pitch: -0.10, Roll: 0.04}, gaze: euler{Pitch: -0.18, Yaw: 0.10}},
-	"thinking": {weights: map[string]float32{"neutral": 0.85}, blend: 0.5, pose: euler{Pitch: -0.10, Roll: 0.04}, gaze: euler{Pitch: -0.18, Yaw: 0.10}},
-}
+var emotionSpecs = func() map[string]emotionSpec {
+	m := make(map[string]emotionSpec, len(vrmanim.EmotionSpecs))
+	for name, s := range vrmanim.EmotionSpecs {
+		m[name] = emotionSpec{
+			weights:       s.Weights,
+			blend:         s.BlendSec,
+			hold:          s.HoldSec,
+			pose:          euler{Pitch: s.PosePitch, Yaw: s.PoseYaw, Roll: s.PoseRoll},
+			gaze:          euler{Pitch: s.GazePitch, Yaw: s.GazeYaw},
+			lean:          s.Lean,
+			blinkSuppress: s.BlinkSuppress,
+			squint:        s.Squint,
+		}
+	}
+	return m
+}()
 
 // defaultEmotionHold is how long an emotion stays before relaxing to neutral
 // when its spec does not say otherwise.
 const defaultEmotionHold = 4.0
 
-// emotionSpecFor resolves a backend emotion name (case-insensitive) to its
-// spec, falling back to neutral for unknown names.
+// emotionSpecFor resolves a backend emotion name (alias-aware,
+// case-insensitive) to its spec, falling back to neutral for unknown names.
 func emotionSpecFor(name string) emotionSpec {
-	if spec, ok := emotionSpecs[strings.ToLower(strings.TrimSpace(name))]; ok {
-		return spec
-	}
-	return emotionSpecs["neutral"]
+	return emotionSpecs[vrmanim.CanonicalEmotion(name)]
 }
 
 // emotionPoseTargets returns the intensity-scaled head pose, gaze offset and
@@ -153,6 +146,12 @@ type emotionBlend struct {
 	poseCur, poseTgt euler
 	gazeCur, gazeTgt euler
 	leanCur, leanTgt float32
+
+	// Eyelid behaviour of the active emotion, approached at the same rate
+	// as the pose: blinkSuppress scales blink curves down (wide-eyed
+	// shock), squint is a baseline partial lid closure (shy/skeptical).
+	suppressCur, suppressTgt float32
+	squintCur, squintTgt     float32
 }
 
 func newEmotionBlend() *emotionBlend {
@@ -186,7 +185,10 @@ func (e *emotionBlend) set(name string, intensity float32) {
 		e.hold = defaultEmotionHold
 	}
 	e.poseTgt, e.gazeTgt, e.leanTgt = emotionPoseTargets(name, intensity)
-	lowered := strings.ToLower(strings.TrimSpace(name))
+	spec := emotionSpecFor(name)
+	e.suppressTgt = spec.blinkSuppress * intensity
+	e.squintTgt = spec.squint * intensity
+	lowered := vrmanim.CanonicalEmotion(name)
 	e.named = lowered != "neutral" && lowered != "calm"
 }
 
@@ -202,6 +204,8 @@ func (e *emotionBlend) update(dt float32, speaking bool) {
 			e.poseTgt = euler{}
 			e.gazeTgt = euler{}
 			e.leanTgt = 0
+			e.suppressTgt = 0
+			e.squintTgt = 0
 			e.rate = 1 / 0.8
 			e.named = false
 		}
@@ -222,6 +226,8 @@ func (e *emotionBlend) update(dt float32, speaking bool) {
 	e.poseCur = approachEuler(e.poseCur, e.poseTgt, step)
 	e.gazeCur = approachEuler(e.gazeCur, e.gazeTgt, step)
 	e.leanCur = approachScalar(e.leanCur, e.leanTgt, step)
+	e.suppressCur = approachScalar(e.suppressCur, e.suppressTgt, step)
+	e.squintCur = approachScalar(e.squintCur, e.squintTgt, step)
 }
 
 // approachScalar moves cur toward want by at most step (signed).

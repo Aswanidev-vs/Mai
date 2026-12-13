@@ -20,182 +20,32 @@ package main
 
 import (
 	"math"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/user/mai/internal/vrmanim"
 )
 
 // mouthVowels are the VRM mouth expressions the scheduler drives.
 var mouthVowels = []string{"aa", "ih", "ou", "ee", "oh"}
 
-// visemeSegment is one normalized (0..1) slice of a sentence's mouth timeline.
-type visemeSegment struct {
-	T0, T1 float32
-	Viseme string  // "" means a pause/consonant with no vowel shape
-	Open   float32 // 0..1 openness before the audio envelope is applied
-}
-
-const (
-	sentencePauseScale = 1.0
-	sentenceOpenScale  = 1.0
-)
-
-// visemeVowels maps Latin vowel runes to VRM mouth expressions, including the
-// accented forms the browser overlay already handles.
-var visemeVowels = map[rune]string{
-	'a': "aa", 'e': "ee", 'i': "ih", 'o': "oh", 'u': "ou",
-	'à': "aa", 'á': "aa", 'â': "aa", 'ã': "aa", 'ä': "aa", 'æ': "aa", 'å': "aa",
-	'è': "ee", 'é': "ee", 'ê': "ee", 'ë': "ee",
-	'ì': "ih", 'í': "ih", 'î': "ih", 'ï': "ih",
-	'ò': "oh", 'ó': "oh", 'ô': "oh", 'õ': "oh", 'ö': "oh",
-	'ù': "ou", 'ú': "ou", 'û': "ou", 'ü': "ou",
-}
-
-// jitterAt is a deterministic ±10% rhythm variation. The browser uses
-// Math.random here; a hash keeps the native timeline reproducible (and tests
-// stable) while still avoiding every sentence having identical pacing.
-func jitterAt(i int, v float32) float32 {
-	h := uint32(i+1) * 2654435761
-	f := float32(h%1000)/500 - 1 // -1..1
-	return v * (1 + 0.1*f)
-}
-
-func isCJK(r rune) bool {
-	return (r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0x3400 && r <= 0x4DBF) ||
-		(r >= 0xF900 && r <= 0xFAFF)
-}
-
-func isSentenceEnd(r rune) bool {
-	return strings.ContainsRune(".!?。！？", r)
-}
-
-func isClauseEnd(r rune) bool {
-	return strings.ContainsRune(",;:—、；：", r)
-}
+// visemeSegment is the shared vrmanim schedule segment (see
+// internal/vrmanim/lipsync.go for the builder/envelope implementation).
+type visemeSegment = vrmanim.Segment
 
 // buildVisemeSchedule converts sentence text into a normalized mouth timeline.
-// It is a direct port of the browser's buildVisemeSchedule, minus prosody (the
-// native path applies the measured prosody separately through the envelope).
 func buildVisemeSchedule(text string) []visemeSegment {
-	if text == "" {
-		return nil
-	}
-	type unit struct {
-		viseme string
-		weight float32
-		open   float32
-	}
-	var units []unit
-	prevSpace := false
-	idx := 0
-	for len(text) > 0 {
-		r, size := utf8.DecodeRuneInString(text)
-		text = text[size:]
-		raw := r
-		ch := unicode.ToLower(r)
-
-		if unicode.IsSpace(ch) {
-			if !prevSpace {
-				units = append(units, unit{weight: jitterAt(idx, 0.4*sentencePauseScale)})
-				idx++
-			}
-			prevSpace = true
-			continue
-		}
-		prevSpace = false
-
-		switch {
-		case isSentenceEnd(raw):
-			// Collapse an ellipsis into one breath point.
-			if raw == '.' {
-				for strings.HasPrefix(text, ".") {
-					text = text[1:]
-				}
-			}
-			units = append(units, unit{weight: jitterAt(idx, 1.8*sentencePauseScale)})
-			idx++
-		case isClauseEnd(raw):
-			units = append(units, unit{weight: jitterAt(idx, 0.9*sentencePauseScale)})
-			idx++
-		case visemeVowels[ch] != "":
-			stressed := raw != ch // uppercase letters carry the stress
-			weight := float32(1.5)
-			if stressed {
-				weight = 2.0
-			}
-			units = append(units, unit{viseme: visemeVowels[ch], weight: jitterAt(idx, weight), open: 1})
-			idx++
-		case isCJK(raw):
-			units = append(units, unit{viseme: "aa", weight: jitterAt(idx, 1.4), open: 1})
-			idx++
-		case unicode.IsDigit(raw):
-			units = append(units, unit{viseme: "oh", weight: jitterAt(idx, 1.2), open: 0.8})
-			idx++
-		default:
-			units = append(units, unit{weight: jitterAt(idx, 0.9), open: 0.15})
-			idx++
-		}
-	}
-	if len(units) == 0 {
-		return nil
-	}
-	var total float32
-	for _, u := range units {
-		total += u.weight
-	}
-	if total <= 0 {
-		return nil
-	}
-	segs := make([]visemeSegment, 0, len(units))
-	var cursor float32
-	for _, u := range units {
-		dur := u.weight / total
-		t1 := cursor + dur
-		if t1 > 1 {
-			t1 = 1
-		}
-		segs = append(segs, visemeSegment{
-			T0: cursor, T1: t1, Viseme: u.viseme,
-			Open: float32(math.Min(1, float64(u.open*sentenceOpenScale))),
-		})
-		cursor = t1
-	}
-	segs[len(segs)-1].T1 = 1
-	return segs
+	return vrmanim.BuildSchedule(text)
 }
 
 // visemeAt returns the segment active at normalized phase [0..1].
 func visemeAt(segs []visemeSegment, phase float32) *visemeSegment {
-	if len(segs) == 0 {
-		return nil
-	}
-	if phase < 0 {
-		phase = 0
-	} else if phase > 1 {
-		phase = 1
-	}
-	for i := range segs {
-		if phase >= segs[i].T0 && phase < segs[i].T1 {
-			return &segs[i]
-		}
-	}
-	return &segs[len(segs)-1]
+	return vrmanim.VisemeAt(segs, phase)
 }
 
 // estimateSpeechDuration is the fallback for a sentence whose PCM has not been
 // synthesized yet: roughly one character per 75 ms, bounded to a plausible
 // sentence length. It only runs when the core is slower than real time.
 func estimateSpeechDuration(text string) float32 {
-	n := float32(utf8.RuneCountInString(text))
-	d := n * 0.075
-	if d < 0.5 {
-		d = 0.5
-	}
-	if d > 6.0 {
-		d = 6.0
-	}
-	return d
+	return vrmanim.EstimateDuration(text)
 }
 
 const envelopeWindowSeconds = 0.04
@@ -275,10 +125,7 @@ func (b *envelopeBuilder) flushWindow() {
 // and the window index (elapsed/windowSeconds) disagree whenever the two
 // differed by rounding, a short final chunk, or a flushed partial window.
 func envelopeSeconds(windows []float32) float32 {
-	// 40 ms is exactly 1/25 s; dividing by 25 keeps common totals exact in
-	// float32 (5 windows == 0.2) where multiplying by the float32 0.04
-	// drifts a ULP off.
-	return float32(len(windows)) / 25.0
+	return vrmanim.EnvelopeSeconds(windows)
 }
 
 // envelope finishes the partial window and returns the collected data. The
@@ -500,27 +347,7 @@ func (l *lipSyncer) finishLive() {
 // carries the remainder across chunks) instead; this remains for one-shot
 // conversions where alignment across chunks does not matter.
 func pcmEnergyWindows(pcm []byte, rate int) []float32 {
-	if rate <= 0 || len(pcm) < 2 {
-		return nil
-	}
-	cap := int(float64(rate) * envelopeWindowSeconds)
-	if cap < 1 {
-		cap = 1
-	}
-	var out []float32
-	var sum float64
-	n := 0
-	for i := 0; i+1 < len(pcm); i += 2 {
-		s := int16(uint16(pcm[i]) | uint16(pcm[i+1])<<8)
-		v := float64(s) / 32768.0
-		sum += v * v
-		n++
-		if n >= cap {
-			out = append(out, clamp01(float32(math.Sqrt(sum/float64(n)))*4.0))
-			sum, n = 0, 0
-		}
-	}
-	return out
+	return vrmanim.PCMEnergyWindows(pcm, rate)
 }
 
 // update advances the timeline and returns the mouth expression and openness.

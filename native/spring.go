@@ -6,7 +6,9 @@
 // local rotation is then derived so its tail points at the simulated position.
 package main
 
-import "math"
+import (
+	"github.com/user/mai/internal/vrmanim"
+)
 
 // springCollider is a world-space collision shape attached to a node.
 type springCollider struct {
@@ -145,12 +147,11 @@ func (d *characterData) stepSprings(dt float32) {
 			}
 			restTail := transformPoint(parentWorld, [4]float32{j.RestTailLocal[0], j.RestTailLocal[1], j.RestTailLocal[2], 1})
 
-			// Verlet integration with inertia (drag), gravity and stiffness.
-			next := add3(curTail, scale3(sub3(curTail, j.Prev), 1-j.DragForce))
-			next = add3(next, scale3(j.GravityDir, j.GravityPower*dt*dt))
-			next = add3(next, scale3(sub3(restTail, next), clamp01(j.Stiffness*dt)))
-
-			// Colliders push the tail out of the shapes.
+			// Verlet integration with inertia (drag), gravity and stiffness,
+			// plus collider push-out — delegated to internal/vrmanim (the
+			// shared, golden-tested implementation of the same math).
+			var colBuf [16]vrmanim.Collider
+			cols := colBuf[:0]
 			for _, g := range j.Groups {
 				if g < 0 || g >= len(d.SpringColliders) {
 					continue
@@ -162,14 +163,16 @@ func (d *characterData) stepSprings(dt float32) {
 					colWorld := d.Global[col.Node]
 					center := transformPoint(colWorld, [4]float32{col.Offset[0], col.Offset[1], col.Offset[2], 1})
 					radius := col.Radius + j.HitRadius
+					c := vrmanim.Collider{Center: center, Tail: center, Radius: radius}
 					if len3(col.Tail) > 1e-6 {
-						tail := transformPoint(colWorld, [4]float32{col.Tail[0], col.Tail[1], col.Tail[2], 1})
-						next = pushOutCapsule(next, center, tail, radius)
-					} else {
-						next = pushOutSphere(next, center, radius)
+						c.Tail = transformPoint(colWorld, [4]float32{col.Tail[0], col.Tail[1], col.Tail[2], 1})
+					}
+					if len(cols) < len(colBuf) {
+						cols = append(cols, c)
 					}
 				}
 			}
+			next := vrmanim.StepJoint(curTail, j.Prev, restTail, j.GravityDir, j.GravityPower, j.Stiffness, j.DragForce, dt, cols)
 
 			// Rotate the joint so its tail points at the simulated position.
 			currentDir := normalize3(sub3(curTail, jointPos))
@@ -193,25 +196,12 @@ func (d *characterData) stepSprings(dt float32) {
 
 // pushOutSphere moves p to the sphere surface when inside.
 func pushOutSphere(p, center [3]float32, radius float32) [3]float32 {
-	delta := sub3(p, center)
-	dist := len3(delta)
-	if dist >= radius || dist < 1e-6 {
-		return p
-	}
-	return add3(center, scale3(delta, radius/dist))
+	return vrmanim.PushOutSphere(p, center, radius)
 }
 
 // pushOutCapsule moves p outside the capsule a-b when inside.
 func pushOutCapsule(p, a, b [3]float32, radius float32) [3]float32 {
-	ab := sub3(b, a)
-	ap := sub3(p, a)
-	denom := dot3(ab, ab)
-	if denom < 1e-12 {
-		return pushOutSphere(p, a, radius)
-	}
-	t := clamp01(dot3(ap, ab) / denom)
-	closest := add3(a, scale3(ab, t))
-	return pushOutSphere(p, closest, radius)
+	return vrmanim.PushOutCapsule(p, a, b, radius)
 }
 
 // updateSubtree recomputes the world matrices below idx after a local change.
@@ -267,32 +257,12 @@ func inverseRotate(m mat4, v [3]float32) [3]float32 {
 
 // quatFromTo returns the rotation taking unit vector a to unit vector b.
 func quatFromTo(a, b [3]float32) [4]float32 {
-	d := dot3(a, b)
-	if d > 0.9999 {
-		return [4]float32{0, 0, 0, 1}
-	}
-	if d < -0.9999 {
-		axis := cross3(a, [3]float32{1, 0, 0})
-		if dot3(axis, axis) < 1e-6 {
-			axis = cross3(a, [3]float32{0, 0, 1})
-		}
-		axis = normalize3(axis)
-		return [4]float32{axis[0], axis[1], axis[2], 0}
-	}
-	axis := cross3(a, b)
-	s := float32(math.Sqrt(float64(2 * (1 + d))))
-	inv := 1 / s
-	return [4]float32{axis[0] * inv, axis[1] * inv, axis[2] * inv, s * 0.5}
+	return vrmanim.FromTo(a, b)
 }
 
 // quatMul composes rotations: qMul(p, q) applies q then p.
 func quatMul(p, q [4]float32) [4]float32 {
-	return [4]float32{
-		p[3]*q[0] + p[0]*q[3] + p[1]*q[2] - p[2]*q[1],
-		p[3]*q[1] - p[0]*q[2] + p[1]*q[3] + p[2]*q[0],
-		p[3]*q[2] + p[0]*q[1] - p[1]*q[0] + p[2]*q[3],
-		p[3]*q[3] - p[0]*q[0] - p[1]*q[1] - p[2]*q[2],
-	}
+	return vrmanim.Mul(p, q)
 }
 
 func positionOf(m mat4) [3]float32 {
@@ -300,15 +270,9 @@ func positionOf(m mat4) [3]float32 {
 }
 
 func len3(a [3]float32) float32 {
-	return float32(math.Sqrt(float64(dot3(a, a))))
+	return vrmanim.Length(a)
 }
 
 func clamp01(v float32) float32 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
+	return vrmanim.Clamp01(v)
 }
