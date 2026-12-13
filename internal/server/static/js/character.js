@@ -1651,7 +1651,13 @@ class CharacterRenderer {
         const curBlinkL = this.vrm.expressionManager.getValue('blinkLeft') ?? 0;
         const curBlinkR = this.vrm.expressionManager.getValue('blinkRight') ?? 0;
         const curHappy = this.vrm.expressionManager.getValue('happy') ?? 0;
-        const eyesClosed = baseLeft <= BLINK_SKIP_THRESHOLD || curBlink > 0.4 || (curBlinkL > 0.4 && curBlinkR > 0.4) || curHappy > 0.6;
+        // Wide-eyed emotions (shock/surprise) suppress blink curves; shy and
+        // skeptical hold a partial squint. Both scale with the emotion blend
+        // weight so they fade with the expression itself.
+        const emoSpec = EMOTION_MAP[this.currentEmotion];
+        const blinkSuppress = (emoSpec?.blinkSuppress || 0) * (this._emotionWeight || 0);
+        const squint = (emoSpec?.squint || 0) * (this._emotionWeight || 0);
+        const eyesClosed = baseLeft <= BLINK_SKIP_THRESHOLD || curBlink > 0.4 || (curBlinkL > 0.4 && curBlinkR > 0.4) || curHappy > 0.6 || blinkSuppress > 0.5;
         if (bs.phase === 'idle' && eyesClosed) {
             bs.delayMs = this._rand(BLINK_DELAY_MIN, BLINK_DELAY_MAX) * 1000;
             return;
@@ -1669,6 +1675,11 @@ class CharacterRenderer {
                 bs.isPartial = secureRand() < PARTIAL_BLINK_CHANCE;
                 bs.partialIntensity = bs.isPartial ? 0.4 + secureRand() * 0.3 : 1; // 40-70% for partial
             }
+            if (squint > 0) {
+                const floorOpen = 1 - squint;
+                this.vrm.expressionManager.setValue('eyeLOpen', Math.max(baseLeft, floorOpen));
+                this.vrm.expressionManager.setValue('eyeROpen', Math.max(baseRight, floorOpen));
+            }
             return;
         }
 
@@ -1676,13 +1687,13 @@ class CharacterRenderer {
         if (bs.phase === 'closing') {
             bs.progress = Math.min(1, bs.progress + dtMs / (BLINK_CLOSE_DURATION * 1000));
             const eased = easeOutSine(bs.progress);
-            const closeAmount = bs.partialIntensity * eased; // Partial blinks don't close fully
+            const closeAmount = bs.partialIntensity * eased * (1 - blinkSuppress); // Partial blinks don't close fully
             const eyeL = clamp01(bs.startLeft * (1 - closeAmount));
             const eyeR = clamp01(bs.startRight * (1 - closeAmount));
             this.vrm.expressionManager.setValue('eyeLOpen', eyeL);
             this.vrm.expressionManager.setValue('eyeROpen', eyeR);
             // Also set blink expression for models that use it
-            this.vrm.expressionManager.setValue('blink', Math.sin(bs.progress * Math.PI) * bs.partialIntensity);
+            this.vrm.expressionManager.setValue('blink', Math.sin(bs.progress * Math.PI) * bs.partialIntensity * (1 - blinkSuppress));
             if (bs.progress >= 1) {
                 bs.phase = 'opening';
                 bs.progress = 0;
@@ -1694,12 +1705,11 @@ class CharacterRenderer {
         // Opening: move back to base with smooth sine curve
         bs.progress = Math.min(1, bs.progress + dtMs / bs.openDurationMs);
         const eased = easeInSine(bs.progress);
-        const closeAmount = bs.partialIntensity * (1 - eased); // Fade from partial to open
-        const eyeL = clamp01(bs.startLeft * eased);
-        const eyeR = clamp01(bs.startRight * eased);
+        const eyeL = clamp01(bs.startLeft * (1 - (1 - eased) * (1 - blinkSuppress)));
+        const eyeR = clamp01(bs.startRight * (1 - (1 - eased) * (1 - blinkSuppress)));
         this.vrm.expressionManager.setValue('eyeLOpen', eyeL);
         this.vrm.expressionManager.setValue('eyeROpen', eyeR);
-        this.vrm.expressionManager.setValue('blink', Math.sin((1 - bs.progress) * Math.PI) * bs.partialIntensity);
+        this.vrm.expressionManager.setValue('blink', Math.sin((1 - bs.progress) * Math.PI) * bs.partialIntensity * (1 - blinkSuppress));
 
         if (bs.progress >= 1) {
             // Blink complete — reset to idle
