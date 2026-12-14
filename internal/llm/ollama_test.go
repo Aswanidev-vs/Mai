@@ -1,6 +1,11 @@
 package llm
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -92,6 +97,35 @@ func TestBuildChatMessages_KeepsOversizedCurrentTurn(t *testing.T) {
 
 	require.Len(t, got, 2)
 	assert.Equal(t, msg, got[len(got)-1])
+}
+
+// "-1" (never unload) must serialize as the NUMBER -1 — Ollama maps any
+// negative numeric keep_alive to residency-forever. Empty falls back to the
+// 10m pin; duration strings pass through trimmed.
+func TestKeepAliveValue(t *testing.T) {
+	assert.Equal(t, "10m", KeepAliveValue(""))
+	assert.Equal(t, "10m", KeepAliveValue("   "))
+	assert.Equal(t, -1, KeepAliveValue("-1"))
+	assert.Equal(t, -1, KeepAliveValue(" -1 "))
+	assert.Equal(t, "30m", KeepAliveValue("30m"))
+	assert.Equal(t, "0", KeepAliveValue("0"))
+}
+
+// The resolved keep_alive must reach the wire on generation requests.
+func TestGenerateSendsConfiguredKeepAlive(t *testing.T) {
+	var sent map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &sent)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"ok"}`))
+	}))
+	defer srv.Close()
+
+	p := NewOllamaProvider("m", srv.URL+"/api/generate", "", nil, OllamaOptions{KeepAlive: "-1"})
+	_, err := p.Generate(context.Background(), "hi", interfaces.GenerationOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, float64(-1), sent["keep_alive"])
 }
 
 func TestEstimateTokens(t *testing.T) {

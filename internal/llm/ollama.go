@@ -31,6 +31,11 @@ type OllamaOptions struct {
 	// value (e.g. 999) offloads every layer; on an AMD iGPU Ollama's VRAM
 	// heuristic otherwise leaves most layers on the CPU. 0 = Ollama auto.
 	NumGPU int
+
+	// KeepAlive pins model residency across requests: a Go duration string
+	// ("10m", "30m"), "-1" for never unload, or "0" to unload after each
+	// request. "" falls back to the 10m default.
+	KeepAlive string
 }
 
 // OllamaProvider implements interfaces.LLMProvider using the Ollama API
@@ -42,6 +47,7 @@ type OllamaProvider struct {
 	minP         float64
 	numCtx       int
 	numGPU       int
+	keepAlive    string
 	client       *http.Client
 }
 
@@ -54,14 +60,34 @@ func NewOllamaProvider(model, url, systemPrompt string, think *bool, opts Ollama
 		minP:         opts.MinP,
 		numCtx:       opts.NumCtx,
 		numGPU:       opts.NumGPU,
+		keepAlive:    opts.KeepAlive,
 		client:       &http.Client{Timeout: 5 * time.Minute},
 	}
 }
 
-// ollamaKeepAlive pins the model in memory across turns. Ollama's default
-// 5-min unload makes every idle gap pay a multi-second cold load, which is
-// fatal for voice latency.
-const ollamaKeepAlive = "10m"
+// defaultKeepAlive pins the model in memory across turns when no keep_alive
+// is configured. Ollama's default 5-min unload makes every idle gap pay a
+// multi-second cold load, which is fatal for voice latency.
+const defaultKeepAlive = "10m"
+
+// KeepAliveValue resolves a configured keep_alive string to the JSON value
+// Ollama expects. "-1" (never unload) must go over the wire as the NUMBER -1:
+// Ollama parses numeric durations as seconds and maps any negative value to
+// "keep loaded indefinitely", so the numeric form is the verified path.
+func KeepAliveValue(configured string) interface{} {
+	switch v := strings.TrimSpace(configured); v {
+	case "":
+		return defaultKeepAlive
+	case "-1":
+		return -1
+	default:
+		return v
+	}
+}
+
+func (p *OllamaProvider) keepAliveValue() interface{} {
+	return KeepAliveValue(p.keepAlive)
+}
 
 // applyTokenOptions adds min_p and num_ctx to an options map (creating it if
 // nil). num_keep is deliberately not set: Ollama's overflow handling always
@@ -184,7 +210,7 @@ func (p *OllamaProvider) StreamChat(ctx context.Context, messages []interfaces.C
 		callback(chunk)
 	}, true)
 	if err != nil && !streamed && ctx.Err() == nil && p.numCtx > 0 && isContextAllocError(err) {
-		log.Printf("[OLLAMA] Context allocation failed with num_ctx=%d (%v); retrying with Ollama's auto-sized context", p.numCtx, err)
+		log.Printf("[OLLAMA] Context allocation failed with num_ctx=%d (%v); retrying with Ollama's auto-sized context and GPU split", p.numCtx, err)
 		return p.streamChatOnce(ctx, messages, opts, callback, false)
 	}
 	return err
@@ -201,7 +227,12 @@ func (p *OllamaProvider) streamChatOnce(ctx context.Context, messages []interfac
 		options["num_predict"] = opts.MaxTokens
 	}
 	if !pinCtx {
+		// Drop num_gpu too: with num_gpu=999 pinned, an allocation failure
+		// (KV cache + all layers over a small VRAM budget) would otherwise
+		// retry the exact same impossible fit. Auto split lets Ollama size
+		// the load to the card that is actually present.
 		delete(options, "num_ctx")
+		delete(options, "num_gpu")
 		delete(options, "num_keep")
 	}
 
@@ -214,7 +245,7 @@ func (p *OllamaProvider) streamChatOnce(ctx context.Context, messages []interfac
 		"model":      p.model,
 		"messages":   p.buildChatMessages(messages, opts),
 		"stream":     true,
-		"keep_alive": ollamaKeepAlive,
+		"keep_alive": p.keepAliveValue(),
 		"options":    options,
 	}
 	if p.think != nil {
@@ -303,7 +334,7 @@ func (p *OllamaProvider) Generate(ctx context.Context, prompt string, opts inter
 		"prompt":     prompt,
 		"system":     p.systemPrompt,
 		"stream":     false,
-		"keep_alive": ollamaKeepAlive,
+		"keep_alive": p.keepAliveValue(),
 		"options":    options,
 	}
 	if p.think != nil {
@@ -361,7 +392,7 @@ func (p *OllamaProvider) Stream(ctx context.Context, prompt string, opts interfa
 		"prompt":     prompt,
 		"system":     p.systemPrompt,
 		"stream":     true,
-		"keep_alive": ollamaKeepAlive,
+		"keep_alive": p.keepAliveValue(),
 		"options":    options,
 	}
 	if p.think != nil {
@@ -418,7 +449,7 @@ func (p *OllamaProvider) GenerateStructured(ctx context.Context, prompt string, 
 		"system":     p.systemPrompt,
 		"stream":     false,
 		"format":     formatFromSchema(schema),
-		"keep_alive": ollamaKeepAlive,
+		"keep_alive": p.keepAliveValue(),
 		"options":    options,
 	}
 	if p.think != nil {
@@ -480,8 +511,9 @@ func (p *OllamaProvider) Embed(ctx context.Context, text string) ([]float32, err
 	}
 
 	body := map[string]interface{}{
-		"model":  p.model,
-		"prompt": text,
+		"model":      p.model,
+		"prompt":     text,
+		"keep_alive": p.keepAliveValue(),
 	}
 	if opts := p.applyTokenOptions(nil); opts != nil {
 		body["options"] = opts

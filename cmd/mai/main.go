@@ -3223,7 +3223,7 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 		"prompt":     prompt,
 		"system":     cfg.LLM.SystemPrompt,
 		"stream":     false,
-		"keep_alive": "30m",
+		"keep_alive": llm.KeepAliveValue(cfg.LLM.KeepAlive),
 		"options": map[string]interface{}{
 			"temperature": cfg.LLM.Sampling.Temperature,
 			"top_p":       cfg.LLM.Sampling.TopP,
@@ -3235,6 +3235,9 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 	}
 	if cfg.LLM.NumCtx > 0 {
 		body["options"].(map[string]interface{})["num_ctx"] = cfg.LLM.NumCtx
+	}
+	if cfg.LLM.NumGPU > 0 {
+		body["options"].(map[string]interface{})["num_gpu"] = cfg.LLM.NumGPU
 	}
 	if cfg.LLM.Think != nil {
 		body["think"] = *cfg.LLM.Think
