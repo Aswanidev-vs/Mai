@@ -353,9 +353,71 @@ func main() {
 		defer stopOllama()
 	}
 
+	// Warm the local model in the background so its cold load (measured ~36s
+	// at num_gpu=999) overlaps sherpa model init instead of landing inside
+	// the first spoken turn. Failure is non-fatal: the first real turn then
+	// simply pays the load it would have paid anyway.
+	if cfg.LLM.Provider == "ollama" || cfg.LLM.HybridMode {
+		go func() {
+			if err := llm.NewFactory(cfg).WarmupLocal(ctx); err != nil {
+				log.Printf("[OLLAMA] Startup warmup skipped: %v", err)
+			}
+		}()
+	}
+
 	log.Println("========================================")
 	log.Println("  Mai - Offline AI Assistant")
 	log.Println("========================================")
+
+	// Kitten engine state + loader, defined before KWS so the primary engine
+	// can preload in the background while KWS/VAD initialize: its streamed
+	// INT4->fp32 dequant (~402MB -> ~3GB) is the longest single load at
+	// startup, and pure-Go CPU work overlaps sherpa's C init cleanly. The
+	// dual-mode fallback engine still loads synchronously at step 3.
+	var kittenEngine *kittenasr.Pure
+	var fallbackKitten *kittenasr.Pure
+
+	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
+	// both the primary "kitten" model and the dual-mode fallback).
+	loadKittenEngine := func() (*kittenasr.Pure, error) {
+		weightsName := cfg.ASR.Kitten.Weights
+		if weightsName == "" {
+			weightsName = "quantized.safetensors"
+		}
+		tokDir := ""
+		if cfg.ASR.Kitten.Tokenizer != "" {
+			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
+		}
+		// Kitten's scaffold wants a full language name; accept the short
+		// codes used by the other ASR configs ("en").
+		lang := cfg.ASR.Kitten.Language
+		switch strings.ToLower(lang) {
+		case "en":
+			lang = "English"
+		case "auto", "": // auto-detect
+			lang = ""
+		}
+		return kittenasr.LoadPure(kittenasr.PureConfig{
+			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
+			TokenizerDir: tokDir,
+			Language:     lang,
+			Accent:       cfg.ASR.Kitten.Accent,
+			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
+		})
+	}
+
+	type kittenLoadResult struct {
+		eng *kittenasr.Pure
+		err error
+	}
+	var kittenPreload chan kittenLoadResult
+	if cfg.ASR.ActiveModel == "kitten" {
+		kittenPreload = make(chan kittenLoadResult, 1)
+		go func() {
+			eng, err := loadKittenEngine()
+			kittenPreload <- kittenLoadResult{eng: eng, err: err}
+		}()
+	}
 
 	// 1. Initialize KWS (wake word)
 	kwsConfig := sherpa.KeywordSpotterConfig{}
@@ -413,40 +475,9 @@ func main() {
 	// 3. Initialize ASR (supports: qwen3, kitten, nemotron, omnilingual, transducer)
 	var recognizer *sherpa.OnlineRecognizer
 	var offlineRecognizer *sherpa.OfflineRecognizer
-	var kittenEngine *kittenasr.Pure
-	var fallbackKitten *kittenasr.Pure
 	var asrStream *sherpa.OnlineStream
 	// Dual-mode fallback
 	var fallbackOfflineRecognizer *sherpa.OfflineRecognizer
-
-	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
-	// both the primary "kitten" model and the dual-mode fallback).
-	loadKittenEngine := func() (*kittenasr.Pure, error) {
-		weightsName := cfg.ASR.Kitten.Weights
-		if weightsName == "" {
-			weightsName = "quantized.safetensors"
-		}
-		tokDir := ""
-		if cfg.ASR.Kitten.Tokenizer != "" {
-			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
-		}
-		// Kitten's scaffold wants a full language name; accept the short
-		// codes used by the other ASR configs ("en").
-		lang := cfg.ASR.Kitten.Language
-		switch strings.ToLower(lang) {
-		case "en":
-			lang = "English"
-		case "auto", "": // auto-detect
-			lang = ""
-		}
-		return kittenasr.LoadPure(kittenasr.PureConfig{
-			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
-			TokenizerDir: tokDir,
-			Language:     lang,
-			Accent:       cfg.ASR.Kitten.Accent,
-			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
-		})
-	}
 
 	switch cfg.ASR.ActiveModel {
 	case "qwen3":
@@ -471,7 +502,16 @@ func main() {
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
 
 	case "kitten":
-		eng, err := loadKittenEngine()
+		// Collect the background preload started before KWS init; the wait
+		// here is only whatever dequant remains after KWS+VAD loads.
+		var eng *kittenasr.Pure
+		var err error
+		if kittenPreload != nil {
+			res := <-kittenPreload
+			eng, err = res.eng, res.err
+		} else {
+			eng, err = loadKittenEngine()
+		}
 		if err != nil {
 			log.Fatalf("[ASR] Failed to load Kitten recognizer: %v", err)
 		}
@@ -3189,6 +3229,19 @@ func main() {
 // startOllama starts the ollama serve process and returns a function to kill it.
 func startOllama() func() {
 	cmd := exec.Command("ollama", "serve")
+	// Flash attention + quantized KV cache roughly halve KV memory, which is
+	// what lets an all-layers GPU load (num_gpu=999) fit a 4GB card alongside
+	// the context window. Only set values the user hasn't already chosen in
+	// their own environment. NOTE: this only affects a server Mai spawns — a
+	// pre-running tray/service instance keeps its launch environment.
+	env := os.Environ()
+	for _, kv := range []string{"OLLAMA_FLASH_ATTENTION=1", "OLLAMA_KV_CACHE_TYPE=q8_0"} {
+		key := kv[:strings.IndexByte(kv, '=')]
+		if os.Getenv(key) == "" {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		log.Printf("[OLLAMA] Warning: Failed to start ollama serve: %v. Assuming it is already running.", err)
 		return func() {}
@@ -3223,7 +3276,7 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 		"prompt":     prompt,
 		"system":     cfg.LLM.SystemPrompt,
 		"stream":     false,
-		"keep_alive": "30m",
+		"keep_alive": llm.KeepAliveValue(cfg.LLM.KeepAlive),
 		"options": map[string]interface{}{
 			"temperature": cfg.LLM.Sampling.Temperature,
 			"top_p":       cfg.LLM.Sampling.TopP,
@@ -3235,6 +3288,9 @@ func generateOllamaResponse(ctx context.Context, cfg models.Config, prompt strin
 	}
 	if cfg.LLM.NumCtx > 0 {
 		body["options"].(map[string]interface{})["num_ctx"] = cfg.LLM.NumCtx
+	}
+	if cfg.LLM.NumGPU > 0 {
+		body["options"].(map[string]interface{})["num_gpu"] = cfg.LLM.NumGPU
 	}
 	if cfg.LLM.Think != nil {
 		body["think"] = *cfg.LLM.Think

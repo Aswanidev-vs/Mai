@@ -77,10 +77,26 @@ func (f *Factory) TestCloudProvider() error {
 
 func (f *Factory) ollamaOpts() OllamaOptions {
 	return OllamaOptions{
-		MinP:   f.config.LLM.Sampling.MinP,
-		NumCtx: f.config.LLM.NumCtx,
-		NumGPU: f.config.LLM.NumGPU,
+		MinP:      f.config.LLM.Sampling.MinP,
+		NumCtx:    f.config.LLM.NumCtx,
+		NumGPU:    f.config.LLM.NumGPU,
+		KeepAlive: f.config.LLM.KeepAlive,
 	}
+}
+
+// WarmupLocal preloads the local Ollama model (see OllamaProvider.Warmup).
+// It is a no-op unless a local Ollama model can actually serve traffic:
+// provider "ollama", or hybrid mode (whose sensitive-query path is local).
+func (f *Factory) WarmupLocal(ctx context.Context) error {
+	if f.config.LLM.Provider != "ollama" && !f.config.LLM.HybridMode {
+		return nil
+	}
+	localModel := f.config.LLM.LocalModel
+	if localModel == "" {
+		localModel = f.config.LLM.Model
+	}
+	p := NewOllamaProvider(localModel, "http://localhost:11434/api/generate", f.config.LLM.SystemPrompt, f.config.LLM.Think, f.ollamaOpts())
+	return p.Warmup(ctx)
 }
 
 func (f *Factory) CreateHybridProvider() (interfaces.LLMProvider, error) {

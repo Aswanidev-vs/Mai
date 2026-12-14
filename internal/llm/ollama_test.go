@@ -1,13 +1,20 @@
 package llm
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/user/mai/pkg/interfaces"
+	"github.com/user/mai/pkg/models"
 )
 
 func newProvider(systemPrompt string, numCtx int) *OllamaProvider {
@@ -92,6 +99,93 @@ func TestBuildChatMessages_KeepsOversizedCurrentTurn(t *testing.T) {
 
 	require.Len(t, got, 2)
 	assert.Equal(t, msg, got[len(got)-1])
+}
+
+// "-1" (never unload) must serialize as the NUMBER -1 — Ollama maps any
+// negative numeric keep_alive to residency-forever. Empty falls back to the
+// 10m pin; duration strings pass through trimmed.
+func TestKeepAliveValue(t *testing.T) {
+	assert.Equal(t, "10m", KeepAliveValue(""))
+	assert.Equal(t, "10m", KeepAliveValue("   "))
+	assert.Equal(t, -1, KeepAliveValue("-1"))
+	assert.Equal(t, -1, KeepAliveValue(" -1 "))
+	assert.Equal(t, "30m", KeepAliveValue("30m"))
+	assert.Equal(t, "0", KeepAliveValue("0"))
+}
+
+// The resolved keep_alive must reach the wire on generation requests.
+func TestGenerateSendsConfiguredKeepAlive(t *testing.T) {
+	var sent map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &sent)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"ok"}`))
+	}))
+	defer srv.Close()
+
+	p := NewOllamaProvider("m", srv.URL+"/api/generate", "", nil, OllamaOptions{KeepAlive: "-1"})
+	_, err := p.Generate(context.Background(), "hi", interfaces.GenerationOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, float64(-1), sent["keep_alive"])
+}
+
+// Warmup must force a real (1-token) load carrying the SAME num_ctx/num_gpu
+// split as real turns — warming with different options would just pay a
+// second load on the first turn.
+func TestWarmupLoadsModelWithPinnedOptions(t *testing.T) {
+	var sent map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/generate":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &sent)
+			_, _ = w.Write([]byte(`{"response":"x"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOllamaProvider("m", srv.URL+"/api/generate", "", nil, OllamaOptions{NumCtx: 4096, NumGPU: 999, KeepAlive: "-1"})
+	require.NoError(t, p.Warmup(context.Background()))
+	assert.Equal(t, float64(-1), sent["keep_alive"])
+	opts, ok := sent["options"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, float64(1), opts["num_predict"])
+	assert.Equal(t, float64(4096), opts["num_ctx"])
+	assert.Equal(t, float64(999), opts["num_gpu"])
+}
+
+// Warmup runs on a background goroutine at startup, so its readiness loop
+// must honor context cancellation promptly instead of riding out the full
+// 45s deadline — otherwise the goroutine outlives shutdown (a leak).
+func TestWarmupHonorsContextCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL + "/api/generate"
+	srv.Close() // nothing listening: every probe fails fast
+
+	p := NewOllamaProvider("m", url, "", nil, OllamaOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := p.Warmup(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 10*time.Second,
+		"warmup must return on cancellation, not after its 45s readiness deadline")
+}
+
+// A cloud-only factory must not warm anything.
+func TestWarmupLocalSkipsCloudOnly(t *testing.T) {
+	var cfg models.Config
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.HybridMode = false
+	f := NewFactory(cfg)
+	assert.NoError(t, f.WarmupLocal(context.Background()))
 }
 
 func TestEstimateTokens(t *testing.T) {

@@ -377,8 +377,14 @@ llm:
   # pairs early when the budget demands it, so an over-long history can never
   # push the persona out of the prompt. 0 = default 6 pairs.
   chat_history_turns: 6
-  # Note: keep_alive is intentionally NOT set here — Ollama manages model
-  # residency itself (its default 5 min unload); Mai pins it per-request.
+  # keep_alive pins model residency. The timer resets on every request, so
+  # an active conversation never unloads; after 5 idle minutes the model
+  # unloads and frees its ~3.1GB VRAM. Trade-off (measured): resuming after
+  # an unload pays a cold load inside the next turn — ~4s steady-state at
+  # num_gpu=999 (worst ~35s for the very first load on an idle GPU).
+  # Raise to "30m" (or "-1" = never unload) if that resume hang annoys you
+  # more than the resident VRAM does.
+  keep_alive: "5m"
   # CLOUD provider — used when hybrid_mode=true for non-sensitive queries
   # Supported providers: "openai", "gemini", "claude", "openrouter", "nvidia", "llamacpp"
   # If cloud section is empty/missing, falls back to provider/model/url/api_key above
