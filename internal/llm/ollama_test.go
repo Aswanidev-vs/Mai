@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,6 +158,25 @@ func TestWarmupLoadsModelWithPinnedOptions(t *testing.T) {
 	assert.Equal(t, float64(1), opts["num_predict"])
 	assert.Equal(t, float64(4096), opts["num_ctx"])
 	assert.Equal(t, float64(999), opts["num_gpu"])
+}
+
+// Warmup runs on a background goroutine at startup, so its readiness loop
+// must honor context cancellation promptly instead of riding out the full
+// 45s deadline — otherwise the goroutine outlives shutdown (a leak).
+func TestWarmupHonorsContextCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL + "/api/generate"
+	srv.Close() // nothing listening: every probe fails fast
+
+	p := NewOllamaProvider("m", url, "", nil, OllamaOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := p.Warmup(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 10*time.Second,
+		"warmup must return on cancellation, not after its 45s readiness deadline")
 }
 
 // A cloud-only factory must not warm anything.
