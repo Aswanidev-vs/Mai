@@ -545,6 +545,40 @@ func (p *OllamaProvider) Embed(ctx context.Context, text string) ([]float32, err
 	return result.Embedding, nil
 }
 
+// Warmup waits for the Ollama server to answer, then forces a 1-token
+// generation so the model load (weights + KV allocation at the configured
+// num_ctx/num_gpu split) is paid once at startup instead of inside the
+// first spoken turn. A cold all-layers load measured ~36s on a GTX 1650 —
+// far too long to spend mid-conversation, cheap overlapped with sherpa
+// model init. Non-fatal by contract: callers log and continue.
+func (p *OllamaProvider) Warmup(ctx context.Context) error {
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := p.HealthCheck(probeCtx)
+		cancel()
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ollama server not ready: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	if _, err := p.Generate(ctx, "hi", interfaces.GenerationOptions{Temperature: 0, MaxTokens: 1}); err != nil {
+		return fmt.Errorf("warmup generation: %w", err)
+	}
+	log.Printf("[OLLAMA] Model %q warm and resident (keep_alive=%v)", p.model, p.keepAliveValue())
+	return nil
+}
+
 func (p *OllamaProvider) HealthCheck(ctx context.Context) error {
 	// Simple check using /api/tags or similar
 	baseURL := p.url

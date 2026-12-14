@@ -353,6 +353,18 @@ func main() {
 		defer stopOllama()
 	}
 
+	// Warm the local model in the background so its cold load (measured ~36s
+	// at num_gpu=999) overlaps sherpa model init instead of landing inside
+	// the first spoken turn. Failure is non-fatal: the first real turn then
+	// simply pays the load it would have paid anyway.
+	if cfg.LLM.Provider == "ollama" || cfg.LLM.HybridMode {
+		go func() {
+			if err := llm.NewFactory(cfg).WarmupLocal(ctx); err != nil {
+				log.Printf("[OLLAMA] Startup warmup skipped: %v", err)
+			}
+		}()
+	}
+
 	log.Println("========================================")
 	log.Println("  Mai - Offline AI Assistant")
 	log.Println("========================================")
@@ -3189,6 +3201,19 @@ func main() {
 // startOllama starts the ollama serve process and returns a function to kill it.
 func startOllama() func() {
 	cmd := exec.Command("ollama", "serve")
+	// Flash attention + quantized KV cache roughly halve KV memory, which is
+	// what lets an all-layers GPU load (num_gpu=999) fit a 4GB card alongside
+	// the context window. Only set values the user hasn't already chosen in
+	// their own environment. NOTE: this only affects a server Mai spawns — a
+	// pre-running tray/service instance keeps its launch environment.
+	env := os.Environ()
+	for _, kv := range []string{"OLLAMA_FLASH_ATTENTION=1", "OLLAMA_KV_CACHE_TYPE=q8_0"} {
+		key := kv[:strings.IndexByte(kv, '=')]
+		if os.Getenv(key) == "" {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		log.Printf("[OLLAMA] Warning: Failed to start ollama serve: %v. Assuming it is already running.", err)
 		return func() {}

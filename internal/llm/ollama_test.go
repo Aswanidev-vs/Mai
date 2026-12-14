@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/user/mai/pkg/interfaces"
+	"github.com/user/mai/pkg/models"
 )
 
 func newProvider(systemPrompt string, numCtx int) *OllamaProvider {
@@ -126,6 +127,45 @@ func TestGenerateSendsConfiguredKeepAlive(t *testing.T) {
 	_, err := p.Generate(context.Background(), "hi", interfaces.GenerationOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, float64(-1), sent["keep_alive"])
+}
+
+// Warmup must force a real (1-token) load carrying the SAME num_ctx/num_gpu
+// split as real turns — warming with different options would just pay a
+// second load on the first turn.
+func TestWarmupLoadsModelWithPinnedOptions(t *testing.T) {
+	var sent map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/generate":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &sent)
+			_, _ = w.Write([]byte(`{"response":"x"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOllamaProvider("m", srv.URL+"/api/generate", "", nil, OllamaOptions{NumCtx: 4096, NumGPU: 999, KeepAlive: "-1"})
+	require.NoError(t, p.Warmup(context.Background()))
+	assert.Equal(t, float64(-1), sent["keep_alive"])
+	opts, ok := sent["options"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, float64(1), opts["num_predict"])
+	assert.Equal(t, float64(4096), opts["num_ctx"])
+	assert.Equal(t, float64(999), opts["num_gpu"])
+}
+
+// A cloud-only factory must not warm anything.
+func TestWarmupLocalSkipsCloudOnly(t *testing.T) {
+	var cfg models.Config
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.HybridMode = false
+	f := NewFactory(cfg)
+	assert.NoError(t, f.WarmupLocal(context.Background()))
 }
 
 func TestEstimateTokens(t *testing.T) {
