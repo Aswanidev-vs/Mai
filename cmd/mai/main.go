@@ -369,6 +369,56 @@ func main() {
 	log.Println("  Mai - Offline AI Assistant")
 	log.Println("========================================")
 
+	// Kitten engine state + loader, defined before KWS so the primary engine
+	// can preload in the background while KWS/VAD initialize: its streamed
+	// INT4->fp32 dequant (~402MB -> ~3GB) is the longest single load at
+	// startup, and pure-Go CPU work overlaps sherpa's C init cleanly. The
+	// dual-mode fallback engine still loads synchronously at step 3.
+	var kittenEngine *kittenasr.Pure
+	var fallbackKitten *kittenasr.Pure
+
+	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
+	// both the primary "kitten" model and the dual-mode fallback).
+	loadKittenEngine := func() (*kittenasr.Pure, error) {
+		weightsName := cfg.ASR.Kitten.Weights
+		if weightsName == "" {
+			weightsName = "quantized.safetensors"
+		}
+		tokDir := ""
+		if cfg.ASR.Kitten.Tokenizer != "" {
+			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
+		}
+		// Kitten's scaffold wants a full language name; accept the short
+		// codes used by the other ASR configs ("en").
+		lang := cfg.ASR.Kitten.Language
+		switch strings.ToLower(lang) {
+		case "en":
+			lang = "English"
+		case "auto", "": // auto-detect
+			lang = ""
+		}
+		return kittenasr.LoadPure(kittenasr.PureConfig{
+			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
+			TokenizerDir: tokDir,
+			Language:     lang,
+			Accent:       cfg.ASR.Kitten.Accent,
+			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
+		})
+	}
+
+	type kittenLoadResult struct {
+		eng *kittenasr.Pure
+		err error
+	}
+	var kittenPreload chan kittenLoadResult
+	if cfg.ASR.ActiveModel == "kitten" {
+		kittenPreload = make(chan kittenLoadResult, 1)
+		go func() {
+			eng, err := loadKittenEngine()
+			kittenPreload <- kittenLoadResult{eng: eng, err: err}
+		}()
+	}
+
 	// 1. Initialize KWS (wake word)
 	kwsConfig := sherpa.KeywordSpotterConfig{}
 	kwsConfig.ModelConfig.Transducer.Encoder = join(cfg.KWS.ModelDir, cfg.KWS.Encoder)
@@ -425,40 +475,9 @@ func main() {
 	// 3. Initialize ASR (supports: qwen3, kitten, nemotron, omnilingual, transducer)
 	var recognizer *sherpa.OnlineRecognizer
 	var offlineRecognizer *sherpa.OfflineRecognizer
-	var kittenEngine *kittenasr.Pure
-	var fallbackKitten *kittenasr.Pure
 	var asrStream *sherpa.OnlineStream
 	// Dual-mode fallback
 	var fallbackOfflineRecognizer *sherpa.OfflineRecognizer
-
-	// loadKittenEngine builds a Kitten pure-Go engine from config (used for
-	// both the primary "kitten" model and the dual-mode fallback).
-	loadKittenEngine := func() (*kittenasr.Pure, error) {
-		weightsName := cfg.ASR.Kitten.Weights
-		if weightsName == "" {
-			weightsName = "quantized.safetensors"
-		}
-		tokDir := ""
-		if cfg.ASR.Kitten.Tokenizer != "" {
-			tokDir = join(cfg.ASR.Kitten.ModelDir, cfg.ASR.Kitten.Tokenizer)
-		}
-		// Kitten's scaffold wants a full language name; accept the short
-		// codes used by the other ASR configs ("en").
-		lang := cfg.ASR.Kitten.Language
-		switch strings.ToLower(lang) {
-		case "en":
-			lang = "English"
-		case "auto", "": // auto-detect
-			lang = ""
-		}
-		return kittenasr.LoadPure(kittenasr.PureConfig{
-			WeightsPath:  join(cfg.ASR.Kitten.ModelDir, weightsName),
-			TokenizerDir: tokDir,
-			Language:     lang,
-			Accent:       cfg.ASR.Kitten.Accent,
-			MaxNewTokens: cfg.ASR.Kitten.MaxNewTokens,
-		})
-	}
 
 	switch cfg.ASR.ActiveModel {
 	case "qwen3":
@@ -483,7 +502,16 @@ func main() {
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
 
 	case "kitten":
-		eng, err := loadKittenEngine()
+		// Collect the background preload started before KWS init; the wait
+		// here is only whatever dequant remains after KWS+VAD loads.
+		var eng *kittenasr.Pure
+		var err error
+		if kittenPreload != nil {
+			res := <-kittenPreload
+			eng, err = res.eng, res.err
+		} else {
+			eng, err = loadKittenEngine()
+		}
 		if err != nil {
 			log.Fatalf("[ASR] Failed to load Kitten recognizer: %v", err)
 		}
