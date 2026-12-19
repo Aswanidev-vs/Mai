@@ -37,7 +37,7 @@ denoise:
   model: "dpdfnet8.onnx"   # relative to the working directory
   provider: "cpu"          # "cpu" | "cuda" (NVIDIA GPU) | "coreml" (macOS) | "opencl"
   num_threads: 2
-  speech_ratio_min: 0.3    # Denoised/raw energy ratio below which a frame counts as noise, not speech.
+  speech_ratio_min: 0.45   # Denoised/raw energy ratio below which a frame counts as noise, not speech.
                            # Speech stays ~0.7-1.0, fan noise ~0.05-0.2. Raise it if noise still
                            # triggers turns; lower it (e.g. 0.15) if quiet speech gets ignored.
 

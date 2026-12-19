@@ -12,6 +12,16 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// Barge confirm requires BOTH detectors: a fan burst passes the enhancer's
+// ratio test alone but never earns a Silero segment, so it must not confirm.
+// The old OR let either signal alone cut Mai off.
+func TestBargeConfirmed(t *testing.T) {
+	assert.True(t, bargeConfirmed(true, true), "both agree -> confirm")
+	assert.False(t, bargeConfirmed(true, false), "enhancer only (fan burst) -> hold")
+	assert.False(t, bargeConfirmed(false, true), "silero only -> hold")
+	assert.False(t, bargeConfirmed(false, false), "neither -> hold")
+}
+
 func TestGenerateThinkingChime(t *testing.T) {
 	chime := generateThinkingChime(44100)
 
@@ -52,7 +62,7 @@ func TestPlayAudioStreaming_BufferDrain(t *testing.T) {
 		for i := 0; i < 5; i++ {
 			chunk := make([]float32, 1024)
 			for j := range chunk {
-				chunk[j] = float32(math.Sin(2*math.Pi*0.01*float64(j+i*1024)))
+				chunk[j] = float32(math.Sin(2 * math.Pi * 0.01 * float64(j+i*1024)))
 			}
 			ch <- chunk
 			atomic.AddInt32(&generated, 1)
@@ -77,7 +87,7 @@ func TestPlayAudioStreaming_BargeIn(t *testing.T) {
 			for i := 0; i < 100; i++ {
 				chunk := make([]float32, 4096)
 				for j := range chunk {
-					chunk[j] = float32(math.Sin(2*math.Pi*0.01*float64(j+i*4096)))
+					chunk[j] = float32(math.Sin(2 * math.Pi * 0.01 * float64(j+i*4096)))
 				}
 				ch <- chunk
 				time.Sleep(10 * time.Millisecond)

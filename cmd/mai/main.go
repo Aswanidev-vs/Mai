@@ -79,6 +79,18 @@ func bargeArmed(warm bool, coherence, echoMax float64) bool {
 	return warm || coherence < echoMax*0.5
 }
 
+// bargeConfirmed reports whether a sustained candidate may interrupt: the
+// enhancer must have judged the residual speech AND Silero must have
+// produced a segment during THIS candidate (bargeVadWitness). A fan burst
+// passes the enhancer's ratio test transiently but never earns a Silero
+// segment, so requiring both detectors to agree at confirm time is what
+// stops laptop noise from cutting Mai off. Frames still buffer on either
+// signal alone, so genuine quiet speech that one detector momentarily
+// misses loses no audio — it confirms once both agree.
+func bargeConfirmed(denSpeech, sileroSegment bool) bool {
+	return denSpeech && sileroSegment
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -2666,6 +2678,11 @@ func main() {
 	// interruption audio wholesale used to lose its first syllables.
 	var wasTTSPlaying bool
 	var bargeInFlushed bool
+	// bargeVadWitness records that Silero actually produced a speech segment
+	// during the current barge candidate (segments are drained into this
+	// flag in the playback block). Reset when a candidate starts; read at
+	// confirm time for the two-detector agreement above.
+	var bargeVadWitness atomic.Bool
 	// bargeCand buffers AEC-clean residual frames while a barge-in
 	// candidate is active during playback (see bargeCandidateBuffer).
 	// Only frames that passed every gate — warm, loud, not-echo, voiced —
@@ -2924,7 +2941,18 @@ func main() {
 					vadBuffer.Pop(cfg.VAD.WindowSize)
 					vadDetector.AcceptWaveform(chunk)
 				}
-				vadSpeech := !vadDetector.IsEmpty()
+				// Drain every completed segment into a per-candidate witness
+				// instead of leaving it queued: an unpopped segment from
+				// before playback would otherwise make vadSpeech true for
+				// the whole reply, confirming fan bursts on stale evidence.
+				// The witness is reset per candidate (see bargeVadWitness),
+				// so only segments produced DURING this candidate count.
+				for !vadDetector.IsEmpty() {
+					vadDetector.Front()
+					vadDetector.Pop()
+					bargeVadWitness.Store(true)
+				}
+				vadSpeech := bargeVadWitness.Load()
 
 				warm := time.Since(time.Unix(0, ttsStartedNano.Load())) > bargeInWarmup
 				loud := crms > bargeLoudThreshold(cfg.Audio.BargeInThreshold*bargeInMargin, bargeFloorRMS)
@@ -2947,8 +2975,21 @@ func main() {
 				//   * voiced - the enhancer must have analysed the residual and
 				//     found speech in it, which rejects a stationary drone that
 				//     clears the energy gate and carries no words.
+				//
+				// Voicing is a two-detector agreement at CONFIRM time, not
+				// either-detector-alone: a non-stationary fan burst (spin-up
+				// whine) can momentarily pass the enhancer's energy-ratio
+				// test ~0.3 while Silero sees no speech, and the old OR let
+				// that alone cut Mai off. The OR still BUFFERs frames (a
+				// candidate starts on either signal, so no audio is lost),
+				// but confirm additionally requires Silero to have produced
+				// a segment during THIS candidate (bargeVadWitness, drained
+				// above). Silero needs ~0.5s of speech to emit a segment, so
+				// a genuine 150ms interruption confirms on its next frames
+				// once Silero agrees; a fan burst never gets a segment.
 				notEcho := coherence < bargeInEchoMax
-				voiced := (denoiser.HaveVerdict() && denoiser.Speech()) || vadSpeech
+				denSpeech := denoiser.HaveVerdict() && denoiser.Speech()
+				voiced := denSpeech || vadSpeech
 				// No frame is queued for ASR here, not even one that looks
 				// voiced: the burst is only a candidate until the sustain gate
 				// confirms it below. Passing frames are buffered in bargeCand
@@ -3018,6 +3059,7 @@ func main() {
 					bargeCand.Append(clean)
 					start := bargeStartNano.Load()
 					if start == 0 {
+						bargeVadWitness.Store(false) // fresh candidate: Silero must re-earn its vote
 						bargeStartNano.Store(time.Now().UnixNano())
 						// Freeze adaptation for the candidate's lifetime:
 						// near-end speech must not be learned as echo.
@@ -3030,6 +3072,21 @@ func main() {
 							dupAdapt.observe(duplex.Observation{Kind: duplex.SpeechBurst, Coherent: coherence, At: time.Now()})
 						}
 					} else if held := time.Since(time.Unix(0, start)); held >= bargeInSustain {
+						// Two-detector agreement at confirm: the enhancer
+						// said speech AND Silero produced a segment during
+						// THIS candidate. A fan burst passes the enhancer's
+						// ratio test transiently but never earns a Silero
+						// segment, so it dies here instead of cutting Mai
+						// off. Genuine speech confirms as soon as Silero
+						// agrees (its segment appears within ~0.5s of onset);
+						// the candidate audio stays buffered meanwhile, so
+						// no syllables are lost to the wait.
+						if !bargeConfirmed(denSpeech, bargeVadWitness.Load()) {
+							if rateLimit(&bargeLogNano, 4*time.Second) {
+								log.Printf("[BARGE-IN] Uncorroborated burst held (RMS=%.4f, enhancer=%v silero=%v) — waiting for agreement.", crms, denSpeech, bargeVadWitness.Load())
+							}
+							return
+						}
 						if dupAdapt != nil {
 							// Legacy confirm already decided; inform the
 							// coordinator so its state tracks reality.
