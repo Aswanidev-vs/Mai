@@ -91,6 +91,30 @@ func bargeConfirmed(denSpeech, sileroSegment bool) bool {
 	return denSpeech && sileroSegment
 }
 
+// pocketMaxFrames caps Pocket's flow-matching frame loop for one synthesis
+// call. Pocket samples every frame of a sentence before decoding any audio,
+// and stops only when its EOS logit crosses a threshold; some ultra-short
+// inputs ("Hmm.") never trip it and run to the engine default of 500 frames
+// — 40 s of audio and ~20 s before the first chunk (measured), blocking the
+// single serial TTS renderer for the whole reply. Natural speech runs ~1.5
+// chars per 80 ms frame, so budget two frames per expected frame plus a
+// fixed margin; a floor keeps a slow interjection expressible.
+func pocketMaxFrames(text string) int {
+	const (
+		floor   = 40  // 3.2 s — enough for a drawn-out "Hmm."
+		ceiling = 500 // engine default (40 s); never exceed it
+	)
+	n := len(strings.TrimSpace(text))
+	frames := ((n*2+2)/3)*2 + 30 // ceil(n/1.5)*2 + 30
+	if frames < floor {
+		return floor
+	}
+	if frames > ceiling {
+		return ceiling
+	}
+	return frames
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -936,10 +960,8 @@ func main() {
 	if cfg.TTS.Pocket.Seed != nil {
 		pocketExtra["seed"] = *cfg.TTS.Pocket.Seed
 	}
-	var pocketExtraJSON json.RawMessage
 	if len(pocketExtra) > 0 {
 		if encoded, err := json.Marshal(pocketExtra); err == nil {
-			pocketExtraJSON = encoded
 			log.Printf("[TTS] Pocket sampling pinned: %s", string(encoded))
 		}
 	}
@@ -1051,10 +1073,21 @@ func main() {
 				genCfg.ReferenceSampleRate = refSampleRate
 				genCfg.ReferenceText = cfg.TTS.VoiceCloning.ReferenceText
 			}
-			// Pocket's sampling extras are Pocket-specific: zipvoice ignores
-			// unknown extra keys but should not receive them at all.
-			if cfg.TTS.ActiveModel == "pocket" && len(pocketExtraJSON) > 0 {
-				genCfg.Extra = pocketExtraJSON
+			// Pocket's extras are Pocket-specific: zipvoice ignores unknown
+			// extra keys but should not receive them at all. max_frames is
+			// set per sentence from its length: without it an input that
+			// never trips Pocket's EOS logit (measured: "Hmm.") runs the
+			// default 500 frames = 40 s of audio, stalling the serial TTS
+			// renderer for ~30 s before the first chunk.
+			if cfg.TTS.ActiveModel == "pocket" {
+				extra := make(map[string]any, len(pocketExtra)+1)
+				for k, v := range pocketExtra {
+					extra[k] = v
+				}
+				extra["max_frames"] = pocketMaxFrames(text)
+				if encoded, err := json.Marshal(extra); err == nil {
+					genCfg.Extra = encoded
+				}
 			}
 			ttsMu.Lock()
 			tts.GenerateWithConfig(text, genCfg, func(samples []float32, _ float32) bool {
