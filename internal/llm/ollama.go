@@ -173,8 +173,19 @@ func (p *OllamaProvider) buildChatMessages(messages []interfaces.ChatMessage, op
 	personaTokens := messageTokens(msgs[:head])
 	body := msgs[head:]
 
+	if personaTokens+messageTokens(body)+chatTemplateOverheadTokens <= budget {
+		return msgs
+	}
+
+	// Drop down to a low watermark, not merely the minimum that fits.
+	// Trimming changes the front of the prompt, which invalidates
+	// llama-server's KV prefix cache and forces a full re-prefill (measured
+	// ~15 s vs ~2 s on the GTX 1650). Stopping just under the budget made
+	// every next turn overflow again and re-prefill again; reserving headroom
+	// leaves several cache-hit turns before the next trim.
+	trimTarget := budget * 60 / 100
 	dropped := 0
-	for len(body) > 1 && personaTokens+messageTokens(body)+chatTemplateOverheadTokens > budget {
+	for len(body) > 1 && personaTokens+messageTokens(body)+chatTemplateOverheadTokens > trimTarget {
 		drop := 2
 		if len(body)-drop < 1 {
 			drop = len(body) - 1
@@ -183,7 +194,7 @@ func (p *OllamaProvider) buildChatMessages(messages []interfaces.ChatMessage, op
 		dropped += drop
 	}
 	if dropped > 0 {
-		log.Printf("[OLLAMA] Dropped %d oldest message(s) to keep the prompt inside num_ctx=%d (persona and current turn kept)", dropped, p.numCtx)
+		log.Printf("[OLLAMA] Dropped %d oldest message(s) to trim history for KV-cache reuse (num_ctx=%d, persona and current turn kept)", dropped, p.numCtx)
 	}
 
 	out := make([]interfaces.ChatMessage, 0, head+len(body))

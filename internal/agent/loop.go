@@ -787,20 +787,24 @@ func (o *Orchestrator) timeOfDayLine() (string, bool) {
 	return fmt.Sprintf("[time: %s, %s]", now.Format("Monday Jan 2, 3:04 PM"), timeOfDay), true
 }
 
-// chatTurns returns the verbatim history as chat messages, trimming pairs that
-// have gone idle first. A trim changes the prompt prefix (one KV cache miss,
-// ~1–2 s reprefill), so it is scheduled here: only once the oldest pair is
-// 90+ seconds old when the buffer is only slightly over — the cost of that
-// cache break lands on the first reply of a new conversation segment instead
-// of mid rapid-fire exchange. Hard over-limit pairs are trimmed immediately.
+// chatTurns returns the verbatim history as chat messages. When the buffer
+// exceeds its cap it is cut back to half the cap rather than slid pair by
+// pair: any trim changes the prompt prefix and invalidates llama-server's KV
+// prefix cache, forcing a full re-prefill on the next request (measured ~15 s
+// vs ~2 s on the GTX 1650). A deep trim happens once every few turns;
+// sliding by one rewrote the prefix on every single turn.
 func (o *Orchestrator) chatTurns() []interfaces.ChatMessage {
 	o.chatMu.Lock()
 	defer o.chatMu.Unlock()
-	for len(o.chatHistory) > o.chatHistoryMax {
-		if len(o.chatHistory) <= o.chatHistoryMax+2 && time.Since(o.chatHistory[0].at) < 90*time.Second {
-			break // rapid-fire dialogue — keep the full buffer, cache intact
+	if o.chatHistoryMax <= 0 {
+		o.chatHistoryMax = 10
+	}
+	if len(o.chatHistory) > o.chatHistoryMax {
+		low := o.chatHistoryMax / 2
+		if low < 1 {
+			low = 1
 		}
-		o.chatHistory = o.chatHistory[1:]
+		o.chatHistory = o.chatHistory[len(o.chatHistory)-low:]
 	}
 	out := make([]interfaces.ChatMessage, 0, len(o.chatHistory)*2)
 	for _, e := range o.chatHistory {

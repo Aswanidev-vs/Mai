@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/goleak"
@@ -640,4 +641,27 @@ func TestTTSTurnLifecycle(t *testing.T) {
 	assert.Greater(t, got[6].seq, got[4].seq, "a new reply must claim a new turn id")
 	assert.Equal(t, got[6].seq, got[7].seq)
 	assert.True(t, got[7].final)
+}
+
+// A history buffer over its cap is trimmed to half the cap (low watermark)
+// instead of one pair per turn: any trim changes the prompt prefix and
+// invalidates llama-server's KV cache, so trimming rarely keeps the
+// intervening turns as cache hits.
+func TestChatTurnsTrimsToLowWatermark(t *testing.T) {
+	now := time.Now()
+	o := &Orchestrator{chatHistoryMax: 6}
+	for i := 0; i < 7; i++ {
+		o.chatHistory = append(o.chatHistory, chatEntry{user: "u", assistant: "a", at: now})
+	}
+	if got := len(o.chatTurns()) / 2; got != 3 {
+		t.Fatalf("over-cap chatTurns returned %d pairs, want 3 (half of cap)", got)
+	}
+
+	o2 := &Orchestrator{chatHistoryMax: 6}
+	for i := 0; i < 6; i++ {
+		o2.chatHistory = append(o2.chatHistory, chatEntry{user: "u", assistant: "a", at: now})
+	}
+	if got := len(o2.chatTurns()) / 2; got != 6 {
+		t.Fatalf("within-cap chatTurns returned %d pairs, want 6 untouched", got)
+	}
 }
