@@ -89,7 +89,7 @@ States (system POV):
 | `Speaking` | TTS playing at least one sentence | first playable chunk |
 | `BarageCandidate` | Residual burst over playback, unconfirmed | burst ≥ threshold while `Speaking` |
 | `Backchannel` | Burst classified as acknowledgment (nod, keep talking) | candidate held < `backchannel_max_ms` |
-| `Interrupted` | Real barge-in confirmed | candidate held ≥ max, or lexical veto |
+| `Interrupted` | Real barge-in confirmed | sustained confirmed speech, or lexical veto |
 
 Key transitions:
 
@@ -101,8 +101,16 @@ Key transitions:
 - `Speaking --residual burst--> BarageCandidate`
 - `BarageCandidate --burst ends < backchannel_max_ms--> Backchannel`
   (publish nod event, drop burst audio, return to `Speaking`)
-- `BarageCandidate --burst sustained ≥ backchannel_max_ms--> Interrupted`
-  (stop player, `InterruptCurrent()`, record truncated turn)
+- `BarageCandidate --burst ends ≥ backchannel_max_ms (unconfirmed)--> Speaking`
+  (dropped: duration alone never interrupts — a laptop fan burst can outlast
+  the window without carrying speech)
+- `BarageCandidate --sustained speech confirmed--> Interrupted`
+  (legacy gates: loud + not echo + two-detector speech agreement
+  (`bargeConfirmed`: enhancer AND a Silero segment earned during this
+  candidate) held for `barge_in_sustain_ms`; stop player,
+  `InterruptCurrent()`, record truncated turn)
+- `BarageCandidate --legacy gates reject burst (echo / noise)--> Speaking`
+  (`CandidateCanceled`, silent — no nod, no interrupt)
 - `Speaking --playback drained--> Idle`
 - `Interrupted --user segment ends + gate expiry--> Thinking` (next turn)
 

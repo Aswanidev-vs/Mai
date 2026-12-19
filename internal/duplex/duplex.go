@@ -39,6 +39,7 @@ const (
 	AsrFinal                       // finalized ASR text for a segment
 	TtsSentenceStarted             // a TTS sentence became playable
 	TtsDrained                     // playback finished
+	CandidateCanceled              // legacy gates killed a barge candidate (echo/noise)
 
 	// Command kinds.
 	InterruptTurn   // abort the in-flight LLM turn
@@ -66,6 +67,8 @@ func (k Kind) String() string {
 		return "TtsSentenceStarted"
 	case TtsDrained:
 		return "TtsDrained"
+	case CandidateCanceled:
+		return "CandidateCanceled"
 	case InterruptTurn:
 		return "InterruptTurn"
 	case StopPlayback:
@@ -182,9 +185,11 @@ type Config struct {
 	BargeSustainMs int
 
 	// BackchannelMaxMs splits candidate bursts that ended by duration: held
-	// shorter than this is a backchannel, at/above is a real interruption.
-	// Bursts that keep arriving are interrupted at BargeSustainMs instead,
-	// so stop latency never waits for this classifier. <= 0 falls back to
+	// shorter than this is a backchannel (a nod), at/above is dropped as an
+	// unconfirmed noise burst — never an interruption. Interruptions are
+	// confirmed by sustained speech (BargeSustainMs) or a lexical stop word;
+	// duration alone must not cut Mai off, because a laptop fan burst can
+	// outlast this window without carrying speech. <= 0 falls back to
 	// DefaultBackchannelMaxMs.
 	BackchannelMaxMs int
 
@@ -281,10 +286,13 @@ func (c *Coordinator) Observe(o Observation) []Command {
 	case VadEnd:
 		cmds = append(cmds, c.onVadEnd(o)...)
 	case AsrPartial:
-		if c.state == BargeCandidate && (hasInterruptWord(o.Text) || c.heldFor(o.At) >= c.bargeSustain()) {
+		if c.state == BargeCandidate && hasInterruptWord(o.Text) {
 			// A stop-word partial promotes the candidate immediately,
 			// however short the burst: duration would nod at a shouted
 			// "stop!", and the partial is the only signal that fast.
+			// Duration alone is NOT checked here: partials (and empty
+			// clock ticks) must never bypass the adapter's speech
+			// confirmation and turn a noise burst into an interrupt.
 			cmds = append(cmds, c.interruptTurn()...)
 		}
 	case AsrFinal:
@@ -305,6 +313,16 @@ func (c *Coordinator) Observe(o Observation) []Command {
 		c.nodSinceSentence = false
 		switch c.state {
 		case Thinking, Idle, Backchannel, Interrupted:
+			c.state = Speaking
+		}
+	case CandidateCanceled:
+		// The legacy gates killed a barge candidate (echo correlation or
+		// stationary noise): it never became speech, so quietly return to
+		// Speaking with no nod and no interrupt. Without this the
+		// coordinator stayed in BargeCandidate after a dead candidate.
+		switch c.state {
+		case BargeCandidate, Backchannel:
+			c.candidateStart = time.Time{}
 			c.state = Speaking
 		}
 	case TtsDrained:
@@ -381,15 +399,16 @@ func (c *Coordinator) onVadEnd(o Observation) []Command {
 	return nil
 }
 
-// classifyCandidateEnd resolves a burst that ended: sustained bursts are
-// interruptions, short ones are backchannels (when enabled and permitted).
+// classifyCandidateEnd resolves a burst that ended: short ones are
+// backchannels (when enabled and permitted), longer ended bursts are dropped.
+// An interruption is never decided here: only sustained speech (onSpeech at
+// BargeSustainMs) or a lexical stop word may cut Mai off. Duration alone
+// would let a fan burst that outlasted BackchannelMaxMs stop a reply even
+// though the speech confirmation never happened.
 func (c *Coordinator) classifyCandidateEnd(at time.Time) []Command {
 	held := c.heldFor(at)
 	c.candidateStart = time.Time{}
-	if held >= c.backchannelMax() {
-		return c.interruptTurn()
-	}
-	if c.cfg.BackchannelEnabled && c.nodEligible(at) {
+	if held < c.backchannelMax() && c.cfg.BackchannelEnabled && c.nodEligible(at) {
 		// Stay observable as Backchannel (a Speaking sub-state) until the
 		// next sentence, burst, or drain moves the machine on; returning
 		// straight to Speaking would make the state unreachable.
@@ -398,8 +417,9 @@ func (c *Coordinator) classifyCandidateEnd(at time.Time) []Command {
 		c.nodSinceSentence = true
 		return []Command{{Kind: BackchannelNod}}
 	}
-	// Disabled, cooling down, or already nodded this sentence: the burst
-	// is dropped, never fed onward, and playback continues.
+	// Disabled, cooling down, already nodded this sentence, or simply too
+	// long to be an acknowledgment: the burst is dropped, never fed onward,
+	// and playback continues.
 	c.state = Speaking
 	return nil
 }

@@ -58,10 +58,16 @@ func (a *duplexAdapter) observe(o duplex.Observation) []duplex.Command {
 		return nil
 	}
 	cmds := a.coord.Observe(o)
-	// Replay the frame clock so a held gate expires on schedule even when
-	// no speech/ASR event arrives. Empty partials are the tick kind: they
-	// never overwrite the transcript the gate judges.
-	if a.tickAt != nil && (a.coord.State() == duplex.UserTurnPending || a.coord.State() == duplex.BargeCandidate) {
+	// Replay the frame clock so a held semantic gate expires on schedule
+	// even when no speech/ASR event arrives. Empty partials are the tick
+	// kind: they never overwrite the transcript the gate judges.
+	//
+	// Deliberately only in UserTurnPending. A barge candidate is timed by
+	// the legacy gate (loud/notEcho/voiced + two-detector confirmation);
+	// ticking it here used to hand the coordinator an AsrPartial that its
+	// sustain check turned into InterruptTurn — cutting Mai off on a noise
+	// burst that the legacy gates had already rejected.
+	if a.tickAt != nil && a.coord.State() == duplex.UserTurnPending {
 		cmds = append(cmds, a.coord.Observe(duplex.Observation{Kind: duplex.AsrPartial, At: a.tickAt()})...)
 	}
 	return cmds

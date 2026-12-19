@@ -247,20 +247,41 @@ func TestCoordinator_GateSurvivesDrain(t *testing.T) {
 	wantState(t, c, Thinking)
 }
 
-// Classification strata for an ended burst: below max nods; at/above max
-// interrupts. (A burst still ARRIVING interrupts at sustain instead — see
-// BargeInCompletes.)
+// Ended bursts only classify acknowledgments: below max nods; at/above max
+// is dropped as an unconfirmed noise burst. An interruption is never
+// decided by the duration of a burst that died — only sustained speech
+// (BargeInCompletes) or a lexical stop word may interrupt.
 func TestCoordinator_EndedBurstStrata(t *testing.T) {
 	// 449ms ended burst: nod.
 	c := speakingCoordinator(t)
 	wantKinds(t, c.Observe(obs(SpeechBurst, 200)))
 	wantKinds(t, c.Observe(obs(VadEnd, 649)), BackchannelNod)
 
-	// 450ms ended burst: interrupt (exactly at the classifier boundary).
+	// 450ms ended burst: dropped silently, playback continues.
 	c2 := speakingCoordinator(t)
 	wantKinds(t, c2.Observe(obs(SpeechBurst, 200)))
-	got := c2.Observe(obs(VadEnd, 650))
-	wantKinds(t, got, InterruptTurn, StopPlayback, RecordTruncated)
+	wantKinds(t, c2.Observe(obs(VadEnd, 650)))
+	wantState(t, c2, Speaking)
+}
+
+// A queued ASR partial or empty clock tick while a candidate is open must
+// not interrupt on elapsed time: only the adapter's legacy gates decide
+// whether a burst is speech. Regression for the tick-driven false
+// interrupts seen as "[DUPLEX] Truncated turn" on fan noise.
+func TestCoordinator_PartialTickNeverInterruptsByDuration(t *testing.T) {
+	c := speakingCoordinator(t)
+	wantKinds(t, c.Observe(obs(SpeechBurst, 200)))
+	wantState(t, c, BargeCandidate)
+
+	// Way past sustain, empty tick and non-veto partial: no commands.
+	wantKinds(t, c.Observe(obsText(AsrPartial, 500, "")))
+	wantKinds(t, c.Observe(obsText(AsrPartial, 600, "yeah so")))
+	wantState(t, c, BargeCandidate)
+
+	// Explicit cancellation (legacy gates rejected the burst) quietly
+	// returns to Speaking without a nod or interrupt.
+	wantKinds(t, c.Observe(obs(CandidateCanceled, 700)))
+	wantState(t, c, Speaking)
 }
 
 func TestCoordinator_LexicalVeto(t *testing.T) {

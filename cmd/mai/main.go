@@ -2782,7 +2782,7 @@ func main() {
 			if atNano, ok := dupAdapt.takeDrain(); ok {
 				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.TtsDrained, At: time.Unix(0, atNano)})...)
 			}
-			if dupAdapt.coord.State() == duplex.UserTurnPending || dupAdapt.coord.State() == duplex.BargeCandidate {
+			if dupAdapt.coord.State() == duplex.UserTurnPending {
 				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.AsrPartial, At: now})...)
 			}
 			for _, cmd := range frameCmds {
@@ -3006,20 +3006,15 @@ func main() {
 					// candidate audio and unfreeze adaptation. The same two
 					// lines appear in every reset branch below.
 					if dupAdapt != nil && bargeStartNano.Load() != 0 {
-						// Burst ended: let the coordinator classify it
-						// (short = backchannel nod, sustained = interrupt).
+						// Burst ended: the coordinator may classify a short
+						// burst as a backchannel nod. It never decides an
+						// interrupt from duration alone — unconfirmed bursts
+						// die silently instead of cutting Mai off on noise.
 						cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Coherent: coherence, At: time.Now()})
 						for _, cmd := range cmds {
 							if cmd.Kind == duplex.BackchannelNod {
 								publishCompanionAction(bus, "nod")
 								log.Printf("[BARGE-IN] Backchannel nod (held < %dms, residual RMS=%.4f).", cfg.Audio.BackchannelMaxMs, crms)
-							} else if cmd.Kind == duplex.InterruptTurn {
-								atomic.StoreInt32(&stopPlayback, 1)
-								publishPhase(bus, "interrupted")
-								if interruptCurrent != nil {
-									interruptCurrent()
-								}
-								bargeInFlushed = true
 							}
 						}
 					}
@@ -3036,6 +3031,9 @@ func main() {
 						echoCanceller.SetAdaptationFrozen(false)
 					}
 				case !notEcho:
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						dupAdapt.observe(duplex.Observation{Kind: duplex.CandidateCanceled, At: time.Now()})
+					}
 					bargeStartNano.Store(0)
 					bargeCand.Clear()
 					if echoCanceller != nil {
@@ -3045,6 +3043,9 @@ func main() {
 						log.Printf("[BARGE-IN] Echo suppressed (residual RMS=%.4f, %.0f%% reference correlation).", crms, coherence*100)
 					}
 				case !voiced:
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						dupAdapt.observe(duplex.Observation{Kind: duplex.CandidateCanceled, At: time.Now()})
+					}
 					bargeStartNano.Store(0)
 					bargeCand.Clear()
 					if echoCanceller != nil {
