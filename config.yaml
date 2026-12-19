@@ -15,6 +15,12 @@ audio:
                             # playback — i.e. her voice leaking through the echo canceller before it has
                             # converged. Raise it if genuine interruptions get ignored while she is talking;
                             # set to 1 to disable the check.
+  semantic_gate_ms: 300          # Brief hold after VAD end before finalizing, so mid-thought pauses don't split one turn in two; 0 = off (finalize immediately)
+  semantic_gate_extend_ms: 600   # Longer hold when the transcript trails off (e.g. ends in "um"), so she waits instead of answering a half-thought
+  backchannel_enabled: true      # Master switch: brief sounds during playback can be acknowledgments (nods) instead of interruptions
+  backchannel_max_ms: 450        # Bursts shorter than this while she speaks are nods ("mm-hm"), not interruptions — she keeps talking
+  backchannel_cooldown_ms: 2000  # Minimum gap between nods, so repeated acknowledgments can't keep resetting her playback
+  interrupt_truncate: true       # On barge-in, remember only what she actually said, so history doesn't claim she finished a sentence she didn't
   thinking_chime: true      # Play a subtle tone during LLM processing
   tts_play_local_always: true  # Voice always on local speakers, even with companion open (no browser autoplay silence)
 

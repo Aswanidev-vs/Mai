@@ -3,14 +3,20 @@ package models
 // Config holds all settings.
 type Config struct {
 	Audio struct {
-		SampleRate         int     `yaml:"sample_rate"`
-		BargeInEnabled     bool    `yaml:"barge_in_enabled"`
-		BargeInThreshold   float64 `yaml:"barge_in_threshold"`
-		BargeInWarmupMs    int     `yaml:"barge_in_warmup_ms"`  // AEC convergence wait before barge-in arms; <=0 = 400ms
-		BargeInSustainMs   int     `yaml:"barge_in_sustain_ms"` // Sustained speech required to trigger; <=0 = 150ms
-		BargeInEchoMax     float64 `yaml:"barge_in_echo_max"`   // Max correlation with Mai's own playback that still counts as an interruption; <=0 = 0.7, >=1 disables
-		ThinkingChime      bool    `yaml:"thinking_chime"`
-		TTSPlayLocalAlways bool    `yaml:"tts_play_local_always"` // Play voice on local speakers even when the companion UI is open; avoids browser autoplay-silence
+		SampleRate            int     `yaml:"sample_rate"`
+		BargeInEnabled        bool    `yaml:"barge_in_enabled"`
+		BargeInThreshold      float64 `yaml:"barge_in_threshold"`
+		BargeInWarmupMs       int     `yaml:"barge_in_warmup_ms"`      // AEC convergence wait before barge-in arms; <=0 = 400ms
+		BargeInSustainMs      int     `yaml:"barge_in_sustain_ms"`     // Sustained speech required to trigger; <=0 = 150ms
+		BargeInEchoMax        float64 `yaml:"barge_in_echo_max"`       // Max correlation with Mai's own playback that still counts as an interruption; <=0 = 0.7, >=1 disables
+		SemanticGateMs        int     `yaml:"semantic_gate_ms"`        // Hold after VAD end before finalizing a turn, so mid-thought pauses don't split it; 0 = off (finalize immediately)
+		SemanticGateExtendMs  int     `yaml:"semantic_gate_extend_ms"` // Extra hold when the transcript trails off (e.g. ends in "um"), so a half-thought isn't answered
+		BackchannelEnabled    bool    `yaml:"backchannel_enabled"`     // Master switch: brief bursts during playback count as acknowledgments (nods), not interruptions
+		BackchannelMaxMs      int     `yaml:"backchannel_max_ms"`      // Bursts shorter than this during playback are backchannels; at/above it is a real interruption
+		BackchannelCooldownMs int     `yaml:"backchannel_cooldown_ms"` // Minimum interval between backchannel nods, so acknowledgments can't repeatedly reset playback
+		InterruptTruncate     bool    `yaml:"interrupt_truncate"`      // Record only the spoken prefix of Mai's reply when barge-in truncates it
+		ThinkingChime         bool    `yaml:"thinking_chime"`
+		TTSPlayLocalAlways    bool    `yaml:"tts_play_local_always"` // Play voice on local speakers even when the companion UI is open; avoids browser autoplay-silence
 	} `yaml:"audio"`
 	// Denoise configures microphone background-noise suppression (Sherpa-ONNX
 	// streaming DPDFNet). It stops stationary noise — laptop fans, HVAC, mains
