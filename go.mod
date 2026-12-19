@@ -8,7 +8,7 @@ require (
 	github.com/go-vgo/robotgo v1.3.9
 	github.com/gorilla/websocket v1.5.3
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
-	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/win v0.0.0-20260619195133-2d76c33a64c1
 	github.com/tggo/goSentencePiece v1.1.0
