@@ -308,6 +308,10 @@ func (c *Coordinator) Observe(o Observation) []Command {
 			c.state = Speaking
 		}
 	case TtsDrained:
+		// A held user turn survives playback drain: it is waiting on ITS
+		// gate, not on playback. Clearing it here would strand the adapter's
+		// pending finalize with no expiry path (the frame-top tick only
+		// runs while gated, and the gate would be gone).
 		switch c.state {
 		case Speaking, Backchannel, BargeCandidate, Interrupted:
 			c.state = Idle
@@ -316,6 +320,8 @@ func (c *Coordinator) Observe(o Observation) []Command {
 			c.lastTranscript = ""
 			c.nodSinceSentence = false
 			c.clearGate()
+		case UserTurnPending:
+			c.candidateStart = time.Time{}
 		}
 	}
 

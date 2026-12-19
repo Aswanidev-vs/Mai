@@ -2239,6 +2239,32 @@ func main() {
 		state = StateWakeWord
 	}
 
+	// finalizeTurn is declared before its gated wrapper so the wrapper can
+	// reference it (closures capture variables, not values, but Go still
+	// requires the declaration to precede use).
+	var finalizeTurn func()
+
+	// finalizeTurnGated is the single entry every legacy finalize site now
+	// goes through. It asks the duplex coordinator whether the turn may
+	// finalize now (gate expired / gate off); when held, the text waits in
+	// sessionText and the frame-top delivery runs finalizeTurn on expiry.
+	// Routing every site here — instead of gating one site — is what stops
+	// the offline pending-result path from bypassing the gate entirely.
+	finalizeTurnGated := func() {
+		if dupAdapt == nil || cfg.Audio.SemanticGateMs <= 0 {
+			finalizeTurn()
+			return
+		}
+		cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Text: sessionText, At: time.Now()})
+		for _, cmd := range cmds {
+			if cmd.Kind == duplex.FinalizeTurn {
+				finalizeTurn()
+				return
+			}
+		}
+		pendingDuplexFinalize = true
+	}
+
 	// finalizeTurn routes the accumulated utterance to the agent/legacy
 	// pipeline and resets all per-turn state.
 	//
@@ -2250,7 +2276,7 @@ func main() {
 	// would append the full transcript once per VAD segment and end the turn on
 	// Silero's 0.5s silence — duplicating the text and cutting the speaker off
 	// mid-sentence.
-	finalizeTurn := func() {
+	finalizeTurn = func() {
 		if !turnStartedAt.IsZero() {
 			observability.RecordStage("asr", time.Since(turnStartedAt))
 		}
@@ -2424,16 +2450,14 @@ func main() {
 			lastVoiceAt = now
 		}
 
-		// Duplex observations: speech onset resumes a gated turn; while
-		// gated, a pending finalize must wait for the coordinator.
-		if dupAdapt != nil {
-			if vadSpeech || frameRMS > 0.004 {
-				dupAdapt.observe(duplex.Observation{Kind: duplex.VadStart, At: now})
-				pendingDuplexFinalize = false
-			}
-			if pendingDuplexFinalize {
-				return
-			}
+		// Duplex observations: speech onset resumes a gated turn, and its
+		// audio must reach ASR in the same turn — so while a finalize is
+		// gated, speech frames are NOT dropped; runListening falls through
+		// and the resumed speech extends the pending turn. The legacy
+		// finalize fires from frame-top delivery on gate expiry instead.
+		if dupAdapt != nil && (vadSpeech || frameRMS > 0.004) {
+			dupAdapt.observe(duplex.Observation{Kind: duplex.VadStart, At: now})
+			pendingDuplexFinalize = false
 		}
 
 		if streaming != nil {
@@ -2528,7 +2552,7 @@ func main() {
 					} else {
 						sessionText = text
 						if text != "" {
-							finalizeTurn()
+							finalizeTurnGated()
 						} else {
 							// Mirror the old synchronous empty
 							// decode: no finalize, stay listening.
@@ -2609,21 +2633,9 @@ func main() {
 
 			log.Println("\n[VAD] End of segment detected.")
 			if sessionText != "" {
-				// Duplex semantic gate: hold the turn open briefly; the
-				// coordinator finalizes when the gate expires (or immediately
-				// when the gate is configured off).
-				if dupAdapt != nil && cfg.Audio.SemanticGateMs > 0 {
-					cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Text: sessionText, At: time.Now()})
-					for _, cmd := range cmds {
-						if cmd.Kind == duplex.FinalizeTurn {
-							finalizeTurn()
-							return
-						}
-					}
-					pendingDuplexFinalize = true
-					return
-				}
-				finalizeTurn()
+				// Duplex semantic gate (every finalize site routes here):
+				// hold briefly, finalize on expiry; gate off = immediate.
+				finalizeTurnGated()
 				return
 			}
 		}

@@ -231,6 +231,38 @@ func TestCoordinator_TranscriptTailSurvivesResume(t *testing.T) {
 	wantState(t, c, UserTurnPending)
 }
 
+// A held user turn survives an unrelated playback drain during the gate:
+// the gate is the user's, not playback's. Clearing on drain would strand
+// the adapter's pending finalize with no expiry path.
+func TestCoordinator_GateSurvivesDrain(t *testing.T) {
+	c := NewCoordinator(testConfig())
+	wantKinds(t, c.Observe(obs(VadStart, 0)))
+	wantKinds(t, c.Observe(obsText(AsrFinal, 100, "tell me a story")))
+	wantKinds(t, c.Observe(obs(VadEnd, 200)), HoldTurn)
+
+	wantKinds(t, c.Observe(obs(TtsDrained, 300)))
+	wantState(t, c, UserTurnPending)
+
+	wantKinds(t, c.Observe(obsText(AsrPartial, 500, "")), FinalizeTurn)
+	wantState(t, c, Thinking)
+}
+
+// Classification strata for an ended burst: below max nods; at/above max
+// interrupts. (A burst still ARRIVING interrupts at sustain instead — see
+// BargeInCompletes.)
+func TestCoordinator_EndedBurstStrata(t *testing.T) {
+	// 449ms ended burst: nod.
+	c := speakingCoordinator(t)
+	wantKinds(t, c.Observe(obs(SpeechBurst, 200)))
+	wantKinds(t, c.Observe(obs(VadEnd, 649)), BackchannelNod)
+
+	// 450ms ended burst: interrupt (exactly at the classifier boundary).
+	c2 := speakingCoordinator(t)
+	wantKinds(t, c2.Observe(obs(SpeechBurst, 200)))
+	got := c2.Observe(obs(VadEnd, 650))
+	wantKinds(t, got, InterruptTurn, StopPlayback, RecordTruncated)
+}
+
 func TestCoordinator_LexicalVeto(t *testing.T) {
 	for _, partial := range []string{"wait—", "stop", "please cancel that", "hold on", "Hold on a moment"} {
 		t.Run(partial, func(t *testing.T) {
