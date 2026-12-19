@@ -33,6 +33,7 @@ import (
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 	"github.com/user/mai/internal/agent"
 	"github.com/user/mai/internal/cognition"
+	"github.com/user/mai/internal/duplex"
 	"github.com/user/mai/internal/events"
 	"github.com/user/mai/internal/kittenasr"
 	"github.com/user/mai/internal/llm"
@@ -146,6 +147,18 @@ func main() {
 	var lastMicRMS float64
 	var lastMicMu sync.Mutex
 	var sherpaMu sync.Mutex // Mutex for all other Sherpa-ONNX calls
+
+	// Duplex coordinator: owns turn-taking policy (see duplex_adapter.go).
+	// Declared early because the TTS player goroutine stages its
+	// playback-edge observations (sentence starts, drain) into it; all
+	// Observe calls happen on the audio-pipeline goroutine below, which is
+	// the single-owner rule the coordinator requires.
+	dupAdapt := newDuplexAdapter(cfg)
+	defer dupAdapt.coord.Close()
+
+	// pendingDuplexFinalize: a VAD segment ended and the legacy loop wants
+	// to finalize; the semantic gate decides when (see duplex_adapter.go).
+	var pendingDuplexFinalize bool
 
 	// End of the last TTS playback, used by the post-TTS AEC window to keep
 	// room reverberation from reaching ASR as false user input. Stored as
@@ -1592,6 +1605,9 @@ func main() {
 			micPipe.Load().SetMaxLag(audioIdleLagFrames)
 			publishTTSAudioChunk(bus, nil, 44100, true, mirrored)
 			publishTranscript(bus, "", true)
+			if dupAdapt != nil {
+				dupAdapt.stageDrain(time.Now().UnixNano())
+			}
 		}
 		for {
 			select {
@@ -1669,6 +1685,9 @@ func main() {
 				// transcript, voice and the browser's viseme schedule advance
 				// on the same timeline (TTS/LLM streaming sync).
 				publishTranscript(bus, item.text, false)
+				if dupAdapt != nil {
+					dupAdapt.stageSentenceStart(item.text, time.Now().UnixNano())
+				}
 				turnOpen = true
 				if item.chunks != nil {
 					mirrored = playRenderedStream(item)
@@ -2405,6 +2424,18 @@ func main() {
 			lastVoiceAt = now
 		}
 
+		// Duplex observations: speech onset resumes a gated turn; while
+		// gated, a pending finalize must wait for the coordinator.
+		if dupAdapt != nil {
+			if vadSpeech || frameRMS > 0.004 {
+				dupAdapt.observe(duplex.Observation{Kind: duplex.VadStart, At: now})
+				pendingDuplexFinalize = false
+			}
+			if pendingDuplexFinalize {
+				return
+			}
+		}
+
 		if streaming != nil {
 			// The decoder worker owns the recognizer. Feed it through the
 			// VAD/energy gate, then poll the worker's latest result. The audio
@@ -2578,6 +2609,20 @@ func main() {
 
 			log.Println("\n[VAD] End of segment detected.")
 			if sessionText != "" {
+				// Duplex semantic gate: hold the turn open briefly; the
+				// coordinator finalizes when the gate expires (or immediately
+				// when the gate is configured off).
+				if dupAdapt != nil && cfg.Audio.SemanticGateMs > 0 {
+					cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Text: sessionText, At: time.Now()})
+					for _, cmd := range cmds {
+						if cmd.Kind == duplex.FinalizeTurn {
+							finalizeTurn()
+							return
+						}
+					}
+					pendingDuplexFinalize = true
+					return
+				}
 				finalizeTurn()
 				return
 			}
@@ -2693,6 +2738,58 @@ func main() {
 		defer sherpaMu.Unlock()
 		vadFedPost = false // per-frame: post-TTS gate may set this below
 		reportFrame(len(samples))
+
+		// --- Duplex coordinator delivery (frame top, pipeline goroutine) ---
+		// Deliver staged playback edges (sentence starts / drain) staged by
+		// the player goroutine, and replay the frame clock so a held semantic
+		// gate expires on schedule. Commands are executed below in the same
+		// order the legacy loop already performs them.
+		if dupAdapt != nil {
+			now := time.Now()
+			var frameCmds []duplex.Command
+			if text, atNano, ok := dupAdapt.takeSentenceStart(); ok {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.TtsSentenceStarted, Text: text, At: time.Unix(0, atNano)})...)
+			}
+			if atNano, ok := dupAdapt.takeDrain(); ok {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.TtsDrained, At: time.Unix(0, atNano)})...)
+			}
+			if dupAdapt.coord.State() == duplex.UserTurnPending || dupAdapt.coord.State() == duplex.BargeCandidate {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.AsrPartial, At: now})...)
+			}
+			for _, cmd := range frameCmds {
+				switch cmd.Kind {
+				case duplex.FinalizeTurn:
+					if pendingDuplexFinalize {
+						pendingDuplexFinalize = false
+						finalizeTurn()
+					}
+				case duplex.BackchannelNod:
+					publishCompanionAction(bus, "nod")
+				case duplex.InterruptTurn:
+					// Coordinator-initiated interrupt (lexical veto / tick-driven
+					// classification). Seed the new turn with whatever gated
+					// candidate audio is buffered, exactly as the legacy
+					// confirm path does — the seed passed every gate.
+					atomic.StoreInt32(&stopPlayback, 1)
+					publishPhase(bus, "interrupted")
+					if interruptCurrent != nil {
+						interruptCurrent()
+					}
+					bargeStartNano.Store(0)
+					beginBargeInTurn(bargeCand.Take())
+					bargeInFlushed = true
+				case duplex.RecordTruncated:
+					log.Printf("[DUPLEX] Truncated turn heard=%q (recorded by legacy path)", cmd.Heard)
+				}
+			}
+			if pendingDuplexFinalize && dupAdapt.coord.State() == duplex.Thinking {
+				// Coordinator finalized the turn but the FinalizeTurn command
+				// did not reach us (command-order edge). Flush the held text
+				// through the legacy path now.
+				pendingDuplexFinalize = false
+				finalizeTurn()
+			}
+		}
 		if startupTTSActive.Load() {
 			// "System ready" shortened the startup window enough to overlap
 			// capture on fast starts. Drop those frames rather than letting
@@ -2855,9 +2952,34 @@ func main() {
 					// Candidate died (or never started): discard any buffered
 					// candidate audio and unfreeze adaptation. The same two
 					// lines appear in every reset branch below.
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						// Burst ended: let the coordinator classify it
+						// (short = backchannel nod, sustained = interrupt).
+						cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Coherent: coherence, At: time.Now()})
+						for _, cmd := range cmds {
+							if cmd.Kind == duplex.BackchannelNod {
+								publishCompanionAction(bus, "nod")
+								log.Printf("[BARGE-IN] Backchannel nod (held < %dms, residual RMS=%.4f).", cfg.Audio.BackchannelMaxMs, crms)
+							} else if cmd.Kind == duplex.InterruptTurn {
+								atomic.StoreInt32(&stopPlayback, 1)
+								publishPhase(bus, "interrupted")
+								if interruptCurrent != nil {
+									interruptCurrent()
+								}
+								bargeInFlushed = true
+							}
+						}
+					}
 					bargeStartNano.Store(0)
-					bargeCand.Clear()
+					if !bargeInFlushed {
+						bargeCand.Clear()
+					}
 					if echoCanceller != nil {
+						// Unfreeze even after a nod: the burst ended, so any
+						// later candidate re-freezes from scratch. Keeping
+						// adaptation frozen past a dead candidate would
+						// silently degrade echo cancellation for the rest
+						// of the reply.
 						echoCanceller.SetAdaptationFrozen(false)
 					}
 				case !notEcho:
@@ -2892,7 +3014,15 @@ func main() {
 						if echoCanceller != nil {
 							echoCanceller.SetAdaptationFrozen(true)
 						}
+						if dupAdapt != nil {
+							dupAdapt.observe(duplex.Observation{Kind: duplex.SpeechBurst, Coherent: coherence, At: time.Now()})
+						}
 					} else if held := time.Since(time.Unix(0, start)); held >= bargeInSustain {
+						if dupAdapt != nil {
+							// Legacy confirm already decided; inform the
+							// coordinator so its state tracks reality.
+							dupAdapt.observe(duplex.Observation{Kind: duplex.SpeechBurst, Coherent: coherence, At: time.Now()})
+						}
 						// The manager does not own the duplex state yet — this
 						// branch only runs while ttsPlaying is set, so reporting
 						// the transition from here is honest, and it is the one
