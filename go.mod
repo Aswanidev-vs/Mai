@@ -14,7 +14,7 @@ require (
 	github.com/tggo/goSentencePiece v1.1.0
 	github.com/yalue/onnxruntime_go v1.29.0
 	go.uber.org/goleak v1.3.0
-	gonum.org/v1/gonum v0.17.0
+	gonum.org/v1/gonum v0.18.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
