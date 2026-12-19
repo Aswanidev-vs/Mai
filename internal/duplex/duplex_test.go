@@ -208,21 +208,25 @@ func TestCoordinator_SemanticGateExtend(t *testing.T) {
 	})
 }
 
-// Regression: a resumed turn constrains the NEXT pending episode by its
-// true tail, not its resumed fragment. Fragment-alone judging ("…buy milk")
-// misses the trailing "um" that the full transcript ends with.
+// Regression: a resumed turn's NEXT pending episode judges continuation by
+// its latest hypothesis ("…buy milk um" — the tail the streaming decoder
+// currently holds), not by the pre-resume fragment. Partials replace, so
+// storage stays bounded by one utterance while the tail stays current.
 func TestCoordinator_TranscriptTailSurvivesResume(t *testing.T) {
 	c := NewCoordinator(testConfig())
 
 	wantKinds(t, c.Observe(obs(VadStart, 0)))
 	wantKinds(t, c.Observe(obsText(AsrFinal, 100, "remind me to")))
+
+	// Pre-resume hypothesis ends WITHOUT a marker: if it leaked through
+	// resume, the next gate would finalize instead of extending.
 	wantKinds(t, c.Observe(obs(VadEnd, 200)), HoldTurn)
 	wantKinds(t, c.Observe(obs(VadStart, 350))) // resume inside gate
 	wantState(t, c, Listening)
-	wantKinds(t, c.Observe(obsText(AsrFinal, 400, "buy milk um")))
+	wantKinds(t, c.Observe(obsText(AsrFinal, 400, "remind me to buy milk um")))
 	wantKinds(t, c.Observe(obs(VadEnd, 500)), HoldTurn) // deadline 800
 
-	// "…buy milk um" ends with a marker: the gate extends once.
+	// Latest hypothesis ends with "um": the gate extends once.
 	wantKinds(t, c.Observe(obsText(AsrPartial, 800, "")), HoldTurn)
 	wantState(t, c, UserTurnPending)
 }

@@ -210,6 +210,9 @@ type Coordinator struct {
 	// lastTranscript is the latest user ASR text seen while a user segment
 	// is open. The gate's continuation check reads it at expiry because ASR
 	// finals routinely lag the VAD-end observation that opens the gate.
+	// Partials are prefixes of one utterance, so they replace rather than
+	// append — appending per frame would grow this without bound during a
+	// long listening stretch and judge the gate on a stale tail.
 	lastTranscript string
 
 	gateDeadline time.Time
@@ -258,15 +261,15 @@ func (c *Coordinator) Observe(o Observation) []Command {
 
 	// Refresh the transcript before gate expiry runs, so an ASR final that
 	// lands at/after the deadline gets to decide continuation with its own
-	// text. Partials are prefixes of the same utterance, not replacements:
-	// concatenating keeps the true tail ("…um") available to the gate even
-	// when a final arrived during the pause. Empty partials never touch it:
-	// expiry still needs a trigger observation, and an empty one must not
-	// erase the turn being gated.
+	// text. Partials are prefixes of the same utterance: replacing keeps
+	// storage bounded by one utterance and the tail current. Resume keeps
+	// the prior text for the same reason (see onSpeech). Empty partials
+	// never touch it: expiry still needs a trigger observation, and an
+	// empty one must not erase the turn being gated.
 	if (o.Kind == AsrPartial || o.Kind == AsrFinal) && strings.TrimSpace(o.Text) != "" {
 		switch c.state {
 		case Listening, UserTurnPending, BargeCandidate, Interrupted:
-			c.lastTranscript = appendTranscript(c.lastTranscript, o.Text)
+			c.lastTranscript = o.Text
 		}
 	}
 
@@ -554,20 +557,6 @@ func endsWithContinuation(text string) bool {
 		return true
 	}
 	return false
-}
-
-// appendTranscript extends the stored transcript with a newer ASR
-// hypothesis. Partials grow the same utterance; concatenating preserves
-// the tail the gate judges, whereas replacing would judge only the latest
-// fragment. Bounded: hypotheses arrive per segment, not per frame.
-func appendTranscript(prev, next string) string {
-	if prev == "" {
-		return next
-	}
-	if next == "" {
-		return prev
-	}
-	return prev + " " + next
 }
 
 // wordTokens lowercases s and splits it into letter-only tokens, so

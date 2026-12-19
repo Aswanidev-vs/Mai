@@ -24,13 +24,10 @@ import (
 type duplexAdapter struct {
 	coord *duplex.Coordinator
 
-	// gated observes are replayed on the next pipeline frame: the
-	// coordinator timestamps expiry, so a held turn finalizes only when
-	// the adapter feeds it a later observation. Frames arrive every
-	// ~25ms while capturing, which is far finer than any gate duration.
-	pending []duplex.Observation
-
-	// tickAt is the clock for gate expiry. Fed by the pipeline goroutine.
+	// tickAt is the clock for gate expiry, fed by the pipeline goroutine.
+	// The coordinator timestamps expiry, so a held turn finalizes only when
+	// the adapter feeds it a later observation; frames arrive every ~25ms
+	// while capturing, far finer than any gate duration.
 	tickAt func() time.Time
 }
 
