@@ -1,19 +1,12 @@
-/* Mai — one greeting, one signal family. No framework. */
+/* Mai — one letter, one voice ribbon, one state machine. No framework. */
 (function () {
   'use strict';
 
   var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  var nav = document.getElementById('nav');
   var toggle = document.getElementById('mobileToggle');
   var links = document.getElementById('navLinks');
 
-  /* --- Nav --- */
-  function syncNav() {
-    nav.classList.toggle('scrolled', window.scrollY > 8);
-  }
-  window.addEventListener('scroll', syncNav, { passive: true });
-  syncNav();
-
+  /* --- Navigation --- */
   function setMenu(open) {
     links.classList.toggle('is-open', open);
     toggle.setAttribute('aria-expanded', String(open));
@@ -32,30 +25,65 @@
     if (window.innerWidth > 640) setMenu(false);
   });
 
-  /* --- Wake her: one state machine, reused by ring and transcript --- */
+  /* --- Voice ribbon: the single signal family, driven by the demo state --- */
   var wakeBtn = document.getElementById('wakeBtn');
-  var stage = document.getElementById('stage');
+  var transcript = document.getElementById('transcript');
   var stateLabel = document.getElementById('stateLabel');
   var youText = document.getElementById('youText');
   var maiText = document.getElementById('maiText');
-  var transcript = document.querySelector('.transcript');
+  var ribbonPath = document.getElementById('ribbonPath');
+  var ribbonNote = document.getElementById('ribbonNote');
   var timers = [];
+  var frame = 0;
+  var amplitude = 2;
+  var targetAmplitude = 2;
+  var phase = 0;
+
   var reply = 'I heard you. I run right here on your machine, so nothing you said left this room. What should I open?';
+  var notes = {
+    idle: 'waiting',
+    listening: 'hearing you',
+    thinking: 'working it out',
+    speaking: 'talking'
+  };
 
-  function later(fn, ms) {
-    timers.push(setTimeout(fn, ms));
-  }
-
+  function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
   function clearTimers() {
     timers.forEach(clearTimeout);
     timers = [];
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+  }
+
+  function drawRibbon() {
+    var width = 1000;
+    var mid = 28;
+    var d = '';
+    for (var x = 0; x <= width; x += 10) {
+      var env = Math.sin(Math.PI * x / width);
+      var y = mid + env * amplitude * (
+        0.62 * Math.sin(x * 0.024 + phase) +
+        0.28 * Math.sin(x * 0.061 - phase * 1.7) +
+        0.10 * Math.sin(x * 0.11 + phase * 0.6)
+      );
+      d += (x === 0 ? 'M' : 'L') + x + ' ' + y.toFixed(1) + ' ';
+    }
+    ribbonPath.setAttribute('d', d.trim());
+  }
+
+  function tick() {
+    amplitude += (targetAmplitude - amplitude) * 0.08;
+    phase += 0.09;
+    drawRibbon();
+    frame = requestAnimationFrame(tick);
   }
 
   function setState(name) {
-    stage.setAttribute('data-state', name);
+    transcript.setAttribute('data-state', name);
     stateLabel.textContent = name;
     stateLabel.setAttribute('data-live', name);
-    transcript.classList.toggle('is-speaking', name === 'speaking');
+    ribbonNote.textContent = notes[name];
+    targetAmplitude = name === 'speaking' ? 21 : name === 'listening' ? 12 : name === 'thinking' ? 6 : 2;
   }
 
   function type(text) {
@@ -66,14 +94,18 @@
     maiText.appendChild(caret);
     var i = 0;
     (function step() {
-      if (i >= text.length) {
-        caret.remove();
-        return;
-      }
+      if (i >= text.length) { caret.remove(); return; }
       caret.before(document.createTextNode(text.charAt(i)));
       i += 1;
       later(step, 26);
     })();
+  }
+
+  function finishWake() {
+    setState('idle');
+    wakeBtn.disabled = false;
+    wakeBtn.classList.remove('is-listening');
+    wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
   }
 
   function wake() {
@@ -84,34 +116,26 @@
     youText.textContent = '“Mai, are you there?”';
     maiText.textContent = '';
     setState('listening');
+    drawRibbon();
 
     if (reduceMotion.matches) {
-      setState('idle');
+      setState('speaking');
+      amplitude = targetAmplitude;
+      drawRibbon();
       maiText.textContent = reply;
-      wakeBtn.disabled = false;
-      wakeBtn.classList.remove('is-listening');
-      wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
+      finishWake();
       return;
     }
 
-    later(function () {
-      setState('thinking');
-    }, 900);
-
-    later(function () {
-      setState('speaking');
-      type(reply);
-    }, 1800);
-
-    later(function () {
-      setState('idle');
-      wakeBtn.disabled = false;
-      wakeBtn.classList.remove('is-listening');
-      wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
-    }, 1800 + reply.length * 26 + 1400);
+    frame = requestAnimationFrame(tick);
+    later(function () { setState('thinking'); }, 850);
+    later(function () { setState('speaking'); type(reply); }, 1650);
+    later(finishWake, 1650 + reply.length * 26 + 1200);
   }
 
-  if (wakeBtn && stage && stateLabel && youText && maiText && transcript) {
+  if (wakeBtn && transcript && ribbonPath && stateLabel && youText && maiText) {
+    setState('idle');
+    drawRibbon();
     wakeBtn.addEventListener('click', wake);
   }
 
@@ -150,29 +174,6 @@
       } else {
         flashCopy(fallbackCopy(text) ? 'Copied' : 'Select it');
       }
-    });
-  }
-
-  /* --- One reveal, shared by every section --- */
-  var revealTargets = document.querySelectorAll(
-    '.head, .f, .step, .terminal, .table, .cta-copy, .cta-stage'
-  );
-
-  if (reduceMotion.matches || !('IntersectionObserver' in window)) {
-    revealTargets.forEach(function (el) { el.classList.add('in'); });
-  } else {
-    var observer = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (entry.isIntersecting) {
-          entry.target.classList.add('in');
-          observer.unobserve(entry.target);
-        }
-      });
-    }, { threshold: 0.1, rootMargin: '0px 0px -40px 0px' });
-
-    revealTargets.forEach(function (el) {
-      el.classList.add('reveal');
-      observer.observe(el);
     });
   }
 })();

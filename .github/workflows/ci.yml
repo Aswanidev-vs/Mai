@@ -12,10 +12,8 @@ jobs:
   go:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v7
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -25,6 +23,11 @@ jobs:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc
           path-type: inherit
+      - name: Check generated browser assets
+        shell: msys2 {0}
+        run: |
+          go run ./cmd/emotiongen
+          git diff --exit-code -- internal/server/static/js/utils.js
       - name: Build
         shell: msys2 {0}
         env:
