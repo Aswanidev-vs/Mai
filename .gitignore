@@ -149,3 +149,5 @@ VRMA_MotionPack.zip
 DUPLEX_IMPLEMENTATION_PLAN.md
 /kitten-asr-small-enhanced/
 /kittenasr/
+*.tzf
+*.gz
