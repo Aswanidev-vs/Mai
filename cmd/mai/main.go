@@ -115,6 +115,72 @@ func pocketMaxFrames(text string) int {
 	return frames
 }
 
+// kittenEmotionState maps Kitten's enriched emotion/delivery/non-verbal tags
+// onto Mai's emotion vocabulary as a single moderate-confidence reading. The
+// ProsodyAnalyzer and text detector still decide the final emotion at
+// HandleInput; this only supplies an extra voice-derived vote.
+func kittenEmotionState(enr kittenasr.Enriched) personality.EmotionState {
+	type valenceArousal struct {
+		emotion personality.EmotionType
+		valence float64
+		arousal float64
+	}
+	classify := func(tag string) (valenceArousal, bool) {
+		switch {
+		case strings.Contains(tag, "excit"), strings.Contains(tag, "enthus"):
+			return valenceArousal{personality.EmotionExcited, 0.85, 0.85}, true
+		case strings.Contains(tag, "happy"), strings.Contains(tag, "joy"), strings.Contains(tag, "cheer"),
+			strings.Contains(tag, "laugh"), strings.Contains(tag, "chuckle"), strings.Contains(tag, "amuse"):
+			return valenceArousal{personality.EmotionHappy, 0.8, 0.6}, true
+		case strings.Contains(tag, "frustr"), strings.Contains(tag, "anger"), strings.Contains(tag, "angry"),
+			strings.Contains(tag, "annoy"), strings.Contains(tag, "groan"), strings.Contains(tag, "ugh"):
+			return valenceArousal{personality.EmotionFrustrated, 0.2, 0.8}, true
+		case strings.Contains(tag, "stress"), strings.Contains(tag, "anx"), strings.Contains(tag, "nervous"),
+			strings.Contains(tag, "worried"), strings.Contains(tag, "gasp"):
+			return valenceArousal{personality.EmotionStressed, 0.25, 0.85}, true
+		case strings.Contains(tag, "sad"), strings.Contains(tag, "down"), strings.Contains(tag, "disappoint"),
+			strings.Contains(tag, "sigh"), strings.Contains(tag, "sob"), strings.Contains(tag, "cry"):
+			return valenceArousal{personality.EmotionSad, 0.2, 0.25}, true
+		case strings.Contains(tag, "calm"), strings.Contains(tag, "relax"), strings.Contains(tag, "soft"),
+			strings.Contains(tag, "gentle"):
+			return valenceArousal{personality.EmotionCalm, 0.6, 0.2}, true
+		}
+		return valenceArousal{}, false
+	}
+
+	votes := 0
+	var best valenceArousal
+	for _, tag := range append(append(append([]string{}, enr.Emotions...), enr.NonVerbals...), enr.Delivery...) {
+		v, ok := classify(strings.ToLower(tag))
+		if !ok {
+			continue
+		}
+		votes++
+		if votes == 1 || v.arousal > best.arousal {
+			best = v
+		}
+	}
+	if votes == 0 {
+		return personality.EmotionState{Type: personality.EmotionNeutral, Source: "kitten-asr"}
+	}
+	confidence := math.Min(0.85, 0.65+0.1*float64(votes-1))
+	return personality.EmotionState{
+		Type:       best.emotion,
+		Confidence: confidence,
+		Valence:    best.valence,
+		Arousal:    best.arousal,
+		Timestamp:  time.Now(),
+		Source:     "kitten-asr",
+	}
+}
+
+func applyKittenEnrichment(orch *agent.Orchestrator, enr kittenasr.Enriched) {
+	if orch == nil {
+		return
+	}
+	orch.IngestASREmotion(kittenEmotionState(enr))
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -191,6 +257,11 @@ func main() {
 	// the single-owner rule the coordinator requires.
 	dupAdapt := newDuplexAdapter(cfg)
 	defer dupAdapt.coord.Close()
+
+	// The cognitive orchestrator is declared here so the audio pipeline's
+	// offline ASR path can feed Kitten's enriched emotion tags into it once
+	// it is constructed in the agentic block below.
+	var orch *agent.Orchestrator
 
 	// pendingDuplexFinalize: a VAD segment ended and the legacy loop wants
 	// to finalize; the semantic gate decides when (see duplex_adapter.go).
@@ -712,6 +783,21 @@ func main() {
 	// offline engine is active (Kitten pure-Go, or a sherpa recognizer).
 	decodeOffline := func(samples []float32) string {
 		if kittenEngine != nil {
+			if cfg.ASR.Kitten.Enrichment {
+				// Phase-0 probe + side-channel: the exact tags this INT4
+				// checkpoint emits on real speech are logged here; clean text
+				// stays identical to StripMarkup and no markup reaches the LLM.
+				raw, err := kittenEngine.TranscribeEnriched(samples)
+				if err != nil {
+					log.Printf("[ASR] Kitten transcribe error: %v", err)
+					return ""
+				}
+				enr := kittenasr.ParseEnriched(raw)
+				log.Printf("[KITTEN-ENRICHED] text=%q emotions=%v delivery=%v nonverbals=%v pauses=%v emphasis=%v accent=%q",
+					enr.Text, enr.Emotions, enr.Delivery, enr.NonVerbals, enr.Pauses, enr.Emphasis, enr.Accent)
+				applyKittenEnrichment(orch, enr)
+				return enr.Text
+			}
 			text, err := kittenEngine.Transcribe(samples)
 			if err != nil {
 				log.Printf("[ASR] Kitten transcribe error: %v", err)
@@ -1802,7 +1888,6 @@ func main() {
 	var interruptCurrent func()
 	// The cognitive orchestrator — reached from the audio pipeline for
 	// prosody ingestion, so it must live in main() scope, not the agentic block.
-	var orch *agent.Orchestrator
 	if cfg.Agentic.Enabled {
 		log.Println("[BOOT] Initializing Agentic Architecture...")
 		bus = events.NewBus()
