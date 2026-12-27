@@ -89,6 +89,29 @@ func TestBuildChatMessages_TrimsOldestHistory(t *testing.T) {
 	assert.LessOrEqual(t, messageTokens(got)+chatTemplateOverheadTokens+280, 1024)
 }
 
+// When trimming is needed the history is dropped to a low watermark (60% of
+// the budget), not the minimum that fits: any trim breaks llama-server's KV
+// prefix cache, so headroom keeps the next turns cache-hit instead of
+// re-prefilling the prompt every turn.
+func TestBuildChatMessages_TrimsToLowWatermarkForPrefixCache(t *testing.T) {
+	p := newProvider("You are Mai.", 1024)
+	history := []interfaces.ChatMessage{{Role: "user", Content: "current question"}}
+	for i := 0; i < 20; i++ {
+		history = append([]interfaces.ChatMessage{
+			{Role: "user", Content: strings.Repeat("older turn ", 40)},
+			{Role: "assistant", Content: "reply"},
+		}, history...)
+	}
+
+	got := p.buildChatMessages(history, interfaces.GenerationOptions{MaxTokens: 280})
+	budget := 1024 - 280 - chatTemplateOverheadTokens
+	target := budget * 60 / 100
+	used := messageTokens(got) + chatTemplateOverheadTokens
+	assert.LessOrEqual(t, used, target, "trimmed prompt must sit at/below the low watermark")
+	assert.Equal(t, "system", got[0].Role)
+	assert.Equal(t, "current question", got[len(got)-1].Content)
+}
+
 // The current turn is kept even when it alone is larger than the budget: it is
 // the only part of the conversation the reply can be about.
 func TestBuildChatMessages_KeepsOversizedCurrentTurn(t *testing.T) {

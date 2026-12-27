@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,40 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+// Barge confirm requires BOTH detectors: a fan burst passes the enhancer's
+// ratio test alone but never earns a Silero segment, so it must not confirm.
+// The old OR let either signal alone cut Mai off.
+func TestBargeConfirmed(t *testing.T) {
+	assert.True(t, bargeConfirmed(true, true), "both agree -> confirm")
+	assert.False(t, bargeConfirmed(true, false), "enhancer only (fan burst) -> hold")
+	assert.False(t, bargeConfirmed(false, true), "silero only -> hold")
+	assert.False(t, bargeConfirmed(false, false), "neither -> hold")
+}
+
+// Pocket's default 500-frame cap is 40 s of audio for a tiny input whose
+// EOS never fires ("Hmm." measured 19.8 s to first chunk / 40 s audio).
+// pocketMaxFrames must bound short inputs to a few seconds while scaling
+// with text length and never exceeding the engine ceiling.
+func TestPocketMaxFramesCapsShortInterjections(t *testing.T) {
+	if n := pocketMaxFrames("Hmm."); n > 45 {
+		t.Fatalf("pocketMaxFrames(%q) = %d, want <= 45 (a few seconds)", "Hmm.", n)
+	}
+	if n := pocketMaxFrames(""); n != 40 {
+		t.Fatalf("pocketMaxFrames(\"\") = %d, want floor 40", n)
+	}
+	short := pocketMaxFrames("Hmm.")
+	long := pocketMaxFrames("I'm not sure which specific answer you're looking for without knowing exactly what we were talking about.")
+	if long <= short {
+		t.Fatalf("long sentence cap %d must exceed short cap %d", long, short)
+	}
+	if long > 500 {
+		t.Fatalf("long sentence cap %d exceeds engine ceiling 500", long)
+	}
+	if n := pocketMaxFrames(strings.Repeat("word ", 300)); n != 500 {
+		t.Fatalf("very long text cap = %d, want ceiling 500", n)
+	}
+}
 
 func TestGenerateThinkingChime(t *testing.T) {
 	chime := generateThinkingChime(44100)
@@ -52,7 +87,7 @@ func TestPlayAudioStreaming_BufferDrain(t *testing.T) {
 		for i := 0; i < 5; i++ {
 			chunk := make([]float32, 1024)
 			for j := range chunk {
-				chunk[j] = float32(math.Sin(2*math.Pi*0.01*float64(j+i*1024)))
+				chunk[j] = float32(math.Sin(2 * math.Pi * 0.01 * float64(j+i*1024)))
 			}
 			ch <- chunk
 			atomic.AddInt32(&generated, 1)
@@ -77,7 +112,7 @@ func TestPlayAudioStreaming_BargeIn(t *testing.T) {
 			for i := 0; i < 100; i++ {
 				chunk := make([]float32, 4096)
 				for j := range chunk {
-					chunk[j] = float32(math.Sin(2*math.Pi*0.01*float64(j+i*4096)))
+					chunk[j] = float32(math.Sin(2 * math.Pi * 0.01 * float64(j+i*4096)))
 				}
 				ch <- chunk
 				time.Sleep(10 * time.Millisecond)

@@ -33,6 +33,7 @@ import (
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 	"github.com/user/mai/internal/agent"
 	"github.com/user/mai/internal/cognition"
+	"github.com/user/mai/internal/duplex"
 	"github.com/user/mai/internal/events"
 	"github.com/user/mai/internal/kittenasr"
 	"github.com/user/mai/internal/llm"
@@ -76,6 +77,108 @@ func bargeLoudThreshold(cfgVal, floor float64) float64 {
 // from her own audio, but lets an instant "stop" interrupt from frame one.
 func bargeArmed(warm bool, coherence, echoMax float64) bool {
 	return warm || coherence < echoMax*0.5
+}
+
+// bargeConfirmed reports whether a sustained candidate may interrupt: the
+// enhancer must have judged the residual speech AND Silero must have
+// produced a segment during THIS candidate (bargeVadWitness). A fan burst
+// passes the enhancer's ratio test transiently but never earns a Silero
+// segment, so requiring both detectors to agree at confirm time is what
+// stops laptop noise from cutting Mai off. Frames still buffer on either
+// signal alone, so genuine quiet speech that one detector momentarily
+// misses loses no audio — it confirms once both agree.
+func bargeConfirmed(denSpeech, sileroSegment bool) bool {
+	return denSpeech && sileroSegment
+}
+
+// pocketMaxFrames caps Pocket's flow-matching frame loop for one synthesis
+// call. Pocket samples every frame of a sentence before decoding any audio,
+// and stops only when its EOS logit crosses a threshold; some ultra-short
+// inputs ("Hmm.") never trip it and run to the engine default of 500 frames
+// — 40 s of audio and ~20 s before the first chunk (measured), blocking the
+// single serial TTS renderer for the whole reply. Natural speech runs ~1.5
+// chars per 80 ms frame, so budget two frames per expected frame plus a
+// fixed margin; a floor keeps a slow interjection expressible.
+func pocketMaxFrames(text string) int {
+	const (
+		floor   = 40  // 3.2 s — enough for a drawn-out "Hmm."
+		ceiling = 500 // engine default (40 s); never exceed it
+	)
+	n := len(strings.TrimSpace(text))
+	frames := ((n*2+2)/3)*2 + 30 // ceil(n/1.5)*2 + 30
+	if frames < floor {
+		return floor
+	}
+	if frames > ceiling {
+		return ceiling
+	}
+	return frames
+}
+
+// kittenEmotionState maps Kitten's enriched emotion/delivery/non-verbal tags
+// onto Mai's emotion vocabulary as a single moderate-confidence reading. The
+// ProsodyAnalyzer and text detector still decide the final emotion at
+// HandleInput; this only supplies an extra voice-derived vote.
+func kittenEmotionState(enr kittenasr.Enriched) personality.EmotionState {
+	type valenceArousal struct {
+		emotion personality.EmotionType
+		valence float64
+		arousal float64
+	}
+	classify := func(tag string) (valenceArousal, bool) {
+		switch {
+		case strings.Contains(tag, "excit"), strings.Contains(tag, "enthus"):
+			return valenceArousal{personality.EmotionExcited, 0.85, 0.85}, true
+		case strings.Contains(tag, "happy"), strings.Contains(tag, "joy"), strings.Contains(tag, "cheer"),
+			strings.Contains(tag, "laugh"), strings.Contains(tag, "chuckle"), strings.Contains(tag, "amuse"):
+			return valenceArousal{personality.EmotionHappy, 0.8, 0.6}, true
+		case strings.Contains(tag, "frustr"), strings.Contains(tag, "anger"), strings.Contains(tag, "angry"),
+			strings.Contains(tag, "annoy"), strings.Contains(tag, "groan"), strings.Contains(tag, "ugh"):
+			return valenceArousal{personality.EmotionFrustrated, 0.2, 0.8}, true
+		case strings.Contains(tag, "stress"), strings.Contains(tag, "anx"), strings.Contains(tag, "nervous"),
+			strings.Contains(tag, "worried"), strings.Contains(tag, "gasp"):
+			return valenceArousal{personality.EmotionStressed, 0.25, 0.85}, true
+		case strings.Contains(tag, "sad"), strings.Contains(tag, "down"), strings.Contains(tag, "disappoint"),
+			strings.Contains(tag, "sigh"), strings.Contains(tag, "sob"), strings.Contains(tag, "cry"):
+			return valenceArousal{personality.EmotionSad, 0.2, 0.25}, true
+		case strings.Contains(tag, "calm"), strings.Contains(tag, "relax"), strings.Contains(tag, "soft"),
+			strings.Contains(tag, "gentle"):
+			return valenceArousal{personality.EmotionCalm, 0.6, 0.2}, true
+		}
+		return valenceArousal{}, false
+	}
+
+	votes := 0
+	var best valenceArousal
+	for _, tag := range append(append(append([]string{}, enr.Emotions...), enr.NonVerbals...), enr.Delivery...) {
+		v, ok := classify(strings.ToLower(tag))
+		if !ok {
+			continue
+		}
+		votes++
+		if votes == 1 || v.arousal > best.arousal {
+			best = v
+		}
+	}
+	if votes == 0 {
+		return personality.EmotionState{Type: personality.EmotionNeutral, Source: "kitten-asr"}
+	}
+	confidence := math.Min(0.85, 0.65+0.1*float64(votes-1))
+	return personality.EmotionState{
+		Type:       best.emotion,
+		Confidence: confidence,
+		Valence:    best.valence,
+		Arousal:    best.arousal,
+		Timestamp:  time.Now(),
+		Source:     "kitten-asr",
+	}
+}
+
+func applyKittenEnrichment(orch *agent.Orchestrator, enr kittenasr.Enriched) {
+	if orch == nil {
+		return
+	}
+	orch.IngestASREmotion(kittenEmotionState(enr))
 }
 
 func main() {
@@ -146,6 +249,23 @@ func main() {
 	var lastMicRMS float64
 	var lastMicMu sync.Mutex
 	var sherpaMu sync.Mutex // Mutex for all other Sherpa-ONNX calls
+
+	// Duplex coordinator: owns turn-taking policy (see duplex_adapter.go).
+	// Declared early because the TTS player goroutine stages its
+	// playback-edge observations (sentence starts, drain) into it; all
+	// Observe calls happen on the audio-pipeline goroutine below, which is
+	// the single-owner rule the coordinator requires.
+	dupAdapt := newDuplexAdapter(cfg)
+	defer dupAdapt.coord.Close()
+
+	// The cognitive orchestrator is declared here so the audio pipeline's
+	// offline ASR path can feed Kitten's enriched emotion tags into it once
+	// it is constructed in the agentic block below.
+	var orch *agent.Orchestrator
+
+	// pendingDuplexFinalize: a VAD segment ended and the legacy loop wants
+	// to finalize; the semantic gate decides when (see duplex_adapter.go).
+	var pendingDuplexFinalize bool
 
 	// End of the last TTS playback, used by the post-TTS AEC window to keep
 	// room reverberation from reaching ASR as false user input. Stored as
@@ -663,6 +783,21 @@ func main() {
 	// offline engine is active (Kitten pure-Go, or a sherpa recognizer).
 	decodeOffline := func(samples []float32) string {
 		if kittenEngine != nil {
+			if cfg.ASR.Kitten.Enrichment {
+				// Phase-0 probe + side-channel: the exact tags this INT4
+				// checkpoint emits on real speech are logged here; clean text
+				// stays identical to StripMarkup and no markup reaches the LLM.
+				raw, err := kittenEngine.TranscribeEnriched(samples)
+				if err != nil {
+					log.Printf("[ASR] Kitten transcribe error: %v", err)
+					return ""
+				}
+				enr := kittenasr.ParseEnriched(raw)
+				log.Printf("[KITTEN-ENRICHED] text=%q emotions=%v delivery=%v nonverbals=%v pauses=%v emphasis=%v accent=%q",
+					enr.Text, enr.Emotions, enr.Delivery, enr.NonVerbals, enr.Pauses, enr.Emphasis, enr.Accent)
+				applyKittenEnrichment(orch, enr)
+				return enr.Text
+			}
 			text, err := kittenEngine.Transcribe(samples)
 			if err != nil {
 				log.Printf("[ASR] Kitten transcribe error: %v", err)
@@ -911,10 +1046,8 @@ func main() {
 	if cfg.TTS.Pocket.Seed != nil {
 		pocketExtra["seed"] = *cfg.TTS.Pocket.Seed
 	}
-	var pocketExtraJSON json.RawMessage
 	if len(pocketExtra) > 0 {
 		if encoded, err := json.Marshal(pocketExtra); err == nil {
-			pocketExtraJSON = encoded
 			log.Printf("[TTS] Pocket sampling pinned: %s", string(encoded))
 		}
 	}
@@ -1026,10 +1159,21 @@ func main() {
 				genCfg.ReferenceSampleRate = refSampleRate
 				genCfg.ReferenceText = cfg.TTS.VoiceCloning.ReferenceText
 			}
-			// Pocket's sampling extras are Pocket-specific: zipvoice ignores
-			// unknown extra keys but should not receive them at all.
-			if cfg.TTS.ActiveModel == "pocket" && len(pocketExtraJSON) > 0 {
-				genCfg.Extra = pocketExtraJSON
+			// Pocket's extras are Pocket-specific: zipvoice ignores unknown
+			// extra keys but should not receive them at all. max_frames is
+			// set per sentence from its length: without it an input that
+			// never trips Pocket's EOS logit (measured: "Hmm.") runs the
+			// default 500 frames = 40 s of audio, stalling the serial TTS
+			// renderer for ~30 s before the first chunk.
+			if cfg.TTS.ActiveModel == "pocket" {
+				extra := make(map[string]any, len(pocketExtra)+1)
+				for k, v := range pocketExtra {
+					extra[k] = v
+				}
+				extra["max_frames"] = pocketMaxFrames(text)
+				if encoded, err := json.Marshal(extra); err == nil {
+					genCfg.Extra = encoded
+				}
 			}
 			ttsMu.Lock()
 			tts.GenerateWithConfig(text, genCfg, func(samples []float32, _ float32) bool {
@@ -1592,6 +1736,9 @@ func main() {
 			micPipe.Load().SetMaxLag(audioIdleLagFrames)
 			publishTTSAudioChunk(bus, nil, 44100, true, mirrored)
 			publishTranscript(bus, "", true)
+			if dupAdapt != nil {
+				dupAdapt.stageDrain(time.Now().UnixNano())
+			}
 		}
 		for {
 			select {
@@ -1669,6 +1816,9 @@ func main() {
 				// transcript, voice and the browser's viseme schedule advance
 				// on the same timeline (TTS/LLM streaming sync).
 				publishTranscript(bus, item.text, false)
+				if dupAdapt != nil {
+					dupAdapt.stageSentenceStart(item.text, time.Now().UnixNano())
+				}
 				turnOpen = true
 				if item.chunks != nil {
 					mirrored = playRenderedStream(item)
@@ -1738,7 +1888,6 @@ func main() {
 	var interruptCurrent func()
 	// The cognitive orchestrator — reached from the audio pipeline for
 	// prosody ingestion, so it must live in main() scope, not the agentic block.
-	var orch *agent.Orchestrator
 	if cfg.Agentic.Enabled {
 		log.Println("[BOOT] Initializing Agentic Architecture...")
 		bus = events.NewBus()
@@ -2220,6 +2369,32 @@ func main() {
 		state = StateWakeWord
 	}
 
+	// finalizeTurn is declared before its gated wrapper so the wrapper can
+	// reference it (closures capture variables, not values, but Go still
+	// requires the declaration to precede use).
+	var finalizeTurn func()
+
+	// finalizeTurnGated is the single entry every legacy finalize site now
+	// goes through. It asks the duplex coordinator whether the turn may
+	// finalize now (gate expired / gate off); when held, the text waits in
+	// sessionText and the frame-top delivery runs finalizeTurn on expiry.
+	// Routing every site here — instead of gating one site — is what stops
+	// the offline pending-result path from bypassing the gate entirely.
+	finalizeTurnGated := func() {
+		if dupAdapt == nil || cfg.Audio.SemanticGateMs <= 0 {
+			finalizeTurn()
+			return
+		}
+		cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Text: sessionText, At: time.Now()})
+		for _, cmd := range cmds {
+			if cmd.Kind == duplex.FinalizeTurn {
+				finalizeTurn()
+				return
+			}
+		}
+		pendingDuplexFinalize = true
+	}
+
 	// finalizeTurn routes the accumulated utterance to the agent/legacy
 	// pipeline and resets all per-turn state.
 	//
@@ -2231,7 +2406,7 @@ func main() {
 	// would append the full transcript once per VAD segment and end the turn on
 	// Silero's 0.5s silence — duplicating the text and cutting the speaker off
 	// mid-sentence.
-	finalizeTurn := func() {
+	finalizeTurn = func() {
 		if !turnStartedAt.IsZero() {
 			observability.RecordStage("asr", time.Since(turnStartedAt))
 		}
@@ -2405,6 +2580,16 @@ func main() {
 			lastVoiceAt = now
 		}
 
+		// Duplex observations: speech onset resumes a gated turn, and its
+		// audio must reach ASR in the same turn — so while a finalize is
+		// gated, speech frames are NOT dropped; runListening falls through
+		// and the resumed speech extends the pending turn. The legacy
+		// finalize fires from frame-top delivery on gate expiry instead.
+		if dupAdapt != nil && (vadSpeech || frameRMS > 0.004) {
+			dupAdapt.observe(duplex.Observation{Kind: duplex.VadStart, At: now})
+			pendingDuplexFinalize = false
+		}
+
 		if streaming != nil {
 			// The decoder worker owns the recognizer. Feed it through the
 			// VAD/energy gate, then poll the worker's latest result. The audio
@@ -2497,7 +2682,7 @@ func main() {
 					} else {
 						sessionText = text
 						if text != "" {
-							finalizeTurn()
+							finalizeTurnGated()
 						} else {
 							// Mirror the old synchronous empty
 							// decode: no finalize, stay listening.
@@ -2578,7 +2763,9 @@ func main() {
 
 			log.Println("\n[VAD] End of segment detected.")
 			if sessionText != "" {
-				finalizeTurn()
+				// Duplex semantic gate (every finalize site routes here):
+				// hold briefly, finalize on expiry; gate off = immediate.
+				finalizeTurnGated()
 				return
 			}
 		}
@@ -2609,6 +2796,11 @@ func main() {
 	// interruption audio wholesale used to lose its first syllables.
 	var wasTTSPlaying bool
 	var bargeInFlushed bool
+	// bargeVadWitness records that Silero actually produced a speech segment
+	// during the current barge candidate (segments are drained into this
+	// flag in the playback block). Reset when a candidate starts; read at
+	// confirm time for the two-detector agreement above.
+	var bargeVadWitness atomic.Bool
 	// bargeCand buffers AEC-clean residual frames while a barge-in
 	// candidate is active during playback (see bargeCandidateBuffer).
 	// Only frames that passed every gate — warm, loud, not-echo, voiced —
@@ -2693,6 +2885,58 @@ func main() {
 		defer sherpaMu.Unlock()
 		vadFedPost = false // per-frame: post-TTS gate may set this below
 		reportFrame(len(samples))
+
+		// --- Duplex coordinator delivery (frame top, pipeline goroutine) ---
+		// Deliver staged playback edges (sentence starts / drain) staged by
+		// the player goroutine, and replay the frame clock so a held semantic
+		// gate expires on schedule. Commands are executed below in the same
+		// order the legacy loop already performs them.
+		if dupAdapt != nil {
+			now := time.Now()
+			var frameCmds []duplex.Command
+			if text, atNano, ok := dupAdapt.takeSentenceStart(); ok {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.TtsSentenceStarted, Text: text, At: time.Unix(0, atNano)})...)
+			}
+			if atNano, ok := dupAdapt.takeDrain(); ok {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.TtsDrained, At: time.Unix(0, atNano)})...)
+			}
+			if dupAdapt.coord.State() == duplex.UserTurnPending {
+				frameCmds = append(frameCmds, dupAdapt.observe(duplex.Observation{Kind: duplex.AsrPartial, At: now})...)
+			}
+			for _, cmd := range frameCmds {
+				switch cmd.Kind {
+				case duplex.FinalizeTurn:
+					if pendingDuplexFinalize {
+						pendingDuplexFinalize = false
+						finalizeTurn()
+					}
+				case duplex.BackchannelNod:
+					publishCompanionAction(bus, "nod")
+				case duplex.InterruptTurn:
+					// Coordinator-initiated interrupt (lexical veto / tick-driven
+					// classification). Seed the new turn with whatever gated
+					// candidate audio is buffered, exactly as the legacy
+					// confirm path does — the seed passed every gate.
+					atomic.StoreInt32(&stopPlayback, 1)
+					publishPhase(bus, "interrupted")
+					if interruptCurrent != nil {
+						interruptCurrent()
+					}
+					bargeStartNano.Store(0)
+					beginBargeInTurn(bargeCand.Take())
+					bargeInFlushed = true
+				case duplex.RecordTruncated:
+					log.Printf("[DUPLEX] Truncated turn heard=%q (recorded by legacy path)", cmd.Heard)
+				}
+			}
+			if pendingDuplexFinalize && dupAdapt.coord.State() == duplex.Thinking {
+				// Coordinator finalized the turn but the FinalizeTurn command
+				// did not reach us (command-order edge). Flush the held text
+				// through the legacy path now.
+				pendingDuplexFinalize = false
+				finalizeTurn()
+			}
+		}
 		if startupTTSActive.Load() {
 			// "System ready" shortened the startup window enough to overlap
 			// capture on fast starts. Drop those frames rather than letting
@@ -2815,7 +3059,18 @@ func main() {
 					vadBuffer.Pop(cfg.VAD.WindowSize)
 					vadDetector.AcceptWaveform(chunk)
 				}
-				vadSpeech := !vadDetector.IsEmpty()
+				// Drain every completed segment into a per-candidate witness
+				// instead of leaving it queued: an unpopped segment from
+				// before playback would otherwise make vadSpeech true for
+				// the whole reply, confirming fan bursts on stale evidence.
+				// The witness is reset per candidate (see bargeVadWitness),
+				// so only segments produced DURING this candidate count.
+				for !vadDetector.IsEmpty() {
+					vadDetector.Front()
+					vadDetector.Pop()
+					bargeVadWitness.Store(true)
+				}
+				vadSpeech := bargeVadWitness.Load()
 
 				warm := time.Since(time.Unix(0, ttsStartedNano.Load())) > bargeInWarmup
 				loud := crms > bargeLoudThreshold(cfg.Audio.BargeInThreshold*bargeInMargin, bargeFloorRMS)
@@ -2838,8 +3093,21 @@ func main() {
 				//   * voiced - the enhancer must have analysed the residual and
 				//     found speech in it, which rejects a stationary drone that
 				//     clears the energy gate and carries no words.
+				//
+				// Voicing is a two-detector agreement at CONFIRM time, not
+				// either-detector-alone: a non-stationary fan burst (spin-up
+				// whine) can momentarily pass the enhancer's energy-ratio
+				// test ~0.3 while Silero sees no speech, and the old OR let
+				// that alone cut Mai off. The OR still BUFFERs frames (a
+				// candidate starts on either signal, so no audio is lost),
+				// but confirm additionally requires Silero to have produced
+				// a segment during THIS candidate (bargeVadWitness, drained
+				// above). Silero needs ~0.5s of speech to emit a segment, so
+				// a genuine 150ms interruption confirms on its next frames
+				// once Silero agrees; a fan burst never gets a segment.
 				notEcho := coherence < bargeInEchoMax
-				voiced := (denoiser.HaveVerdict() && denoiser.Speech()) || vadSpeech
+				denSpeech := denoiser.HaveVerdict() && denoiser.Speech()
+				voiced := denSpeech || vadSpeech
 				// No frame is queued for ASR here, not even one that looks
 				// voiced: the burst is only a candidate until the sustain gate
 				// confirms it below. Passing frames are buffered in bargeCand
@@ -2855,12 +3123,35 @@ func main() {
 					// Candidate died (or never started): discard any buffered
 					// candidate audio and unfreeze adaptation. The same two
 					// lines appear in every reset branch below.
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						// Burst ended: the coordinator may classify a short
+						// burst as a backchannel nod. It never decides an
+						// interrupt from duration alone — unconfirmed bursts
+						// die silently instead of cutting Mai off on noise.
+						cmds := dupAdapt.observe(duplex.Observation{Kind: duplex.VadEnd, Coherent: coherence, At: time.Now()})
+						for _, cmd := range cmds {
+							if cmd.Kind == duplex.BackchannelNod {
+								publishCompanionAction(bus, "nod")
+								log.Printf("[BARGE-IN] Backchannel nod (held < %dms, residual RMS=%.4f).", cfg.Audio.BackchannelMaxMs, crms)
+							}
+						}
+					}
 					bargeStartNano.Store(0)
-					bargeCand.Clear()
+					if !bargeInFlushed {
+						bargeCand.Clear()
+					}
 					if echoCanceller != nil {
+						// Unfreeze even after a nod: the burst ended, so any
+						// later candidate re-freezes from scratch. Keeping
+						// adaptation frozen past a dead candidate would
+						// silently degrade echo cancellation for the rest
+						// of the reply.
 						echoCanceller.SetAdaptationFrozen(false)
 					}
 				case !notEcho:
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						dupAdapt.observe(duplex.Observation{Kind: duplex.CandidateCanceled, At: time.Now()})
+					}
 					bargeStartNano.Store(0)
 					bargeCand.Clear()
 					if echoCanceller != nil {
@@ -2870,6 +3161,9 @@ func main() {
 						log.Printf("[BARGE-IN] Echo suppressed (residual RMS=%.4f, %.0f%% reference correlation).", crms, coherence*100)
 					}
 				case !voiced:
+					if dupAdapt != nil && bargeStartNano.Load() != 0 {
+						dupAdapt.observe(duplex.Observation{Kind: duplex.CandidateCanceled, At: time.Now()})
+					}
 					bargeStartNano.Store(0)
 					bargeCand.Clear()
 					if echoCanceller != nil {
@@ -2884,6 +3178,7 @@ func main() {
 					bargeCand.Append(clean)
 					start := bargeStartNano.Load()
 					if start == 0 {
+						bargeVadWitness.Store(false) // fresh candidate: Silero must re-earn its vote
 						bargeStartNano.Store(time.Now().UnixNano())
 						// Freeze adaptation for the candidate's lifetime:
 						// near-end speech must not be learned as echo.
@@ -2892,7 +3187,30 @@ func main() {
 						if echoCanceller != nil {
 							echoCanceller.SetAdaptationFrozen(true)
 						}
+						if dupAdapt != nil {
+							dupAdapt.observe(duplex.Observation{Kind: duplex.SpeechBurst, Coherent: coherence, At: time.Now()})
+						}
 					} else if held := time.Since(time.Unix(0, start)); held >= bargeInSustain {
+						// Two-detector agreement at confirm: the enhancer
+						// said speech AND Silero produced a segment during
+						// THIS candidate. A fan burst passes the enhancer's
+						// ratio test transiently but never earns a Silero
+						// segment, so it dies here instead of cutting Mai
+						// off. Genuine speech confirms as soon as Silero
+						// agrees (its segment appears within ~0.5s of onset);
+						// the candidate audio stays buffered meanwhile, so
+						// no syllables are lost to the wait.
+						if !bargeConfirmed(denSpeech, bargeVadWitness.Load()) {
+							if rateLimit(&bargeLogNano, 4*time.Second) {
+								log.Printf("[BARGE-IN] Uncorroborated burst held (RMS=%.4f, enhancer=%v silero=%v) — waiting for agreement.", crms, denSpeech, bargeVadWitness.Load())
+							}
+							return
+						}
+						if dupAdapt != nil {
+							// Legacy confirm already decided; inform the
+							// coordinator so its state tracks reality.
+							dupAdapt.observe(duplex.Observation{Kind: duplex.SpeechBurst, Coherent: coherence, At: time.Now()})
+						}
 						// The manager does not own the duplex state yet — this
 						// branch only runs while ttsPlaying is set, so reporting
 						// the transition from here is honest, and it is the one
