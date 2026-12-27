@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1579,6 +1580,32 @@ func (o *Orchestrator) IngestProsody(state personality.EmotionState) {
 	o.prosodyMu.Lock()
 	defer o.prosodyMu.Unlock()
 	o.lastProsody = state
+	o.lastProsodyAt = time.Now()
+}
+
+// IngestASREmotion folds a voice-derived emotion label from the ASR model
+// into the existing prosody reading. It never overrides HandleInput's final
+// emotion decision (which still merges text + recentProsody and records it).
+// A single ASR tag is only a tie-breaker: it wins when prosody is neutral or
+// weak, or when it agrees with the prosody detector.
+func (o *Orchestrator) IngestASREmotion(state personality.EmotionState) {
+	o.prosodyMu.Lock()
+	defer o.prosodyMu.Unlock()
+	if state.Type == "" || state.Type == personality.EmotionNeutral || state.Confidence < 0.5 {
+		return
+	}
+	existing := o.lastProsody
+	if existing.Type != personality.EmotionNeutral && existing.Confidence >= 0.5 && existing.Type != state.Type && existing.Confidence >= state.Confidence {
+		return
+	}
+	merged := state
+	merged.Source = "combined"
+	if existing.Type == state.Type && existing.Confidence >= 0.5 {
+		// Two independent voice readings agree: a modest confidence bump,
+		// capped below 1 so a single utterance cannot lock the mood.
+		merged.Confidence = math.Min(0.95, state.Confidence+0.1)
+	}
+	o.lastProsody = merged
 	o.lastProsodyAt = time.Now()
 }
 

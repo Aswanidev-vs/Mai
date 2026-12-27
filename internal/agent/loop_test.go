@@ -665,3 +665,35 @@ func TestChatTurnsTrimsToLowWatermark(t *testing.T) {
 		t.Fatalf("within-cap chatTurns returned %d pairs, want 6 untouched", got)
 	}
 }
+
+// ASR enrichment is a voice-derived tie-breaker, never an override of the
+// existing stronger prosody reading or of HandleInput's final emotion.
+func TestIngestASREmotion(t *testing.T) {
+	o := &Orchestrator{}
+	asrSad := personality.EmotionState{Type: personality.EmotionSad, Confidence: 0.7}
+
+	o.IngestASREmotion(asrSad)
+	got, ok := o.recentProsody()
+	assert.True(t, ok)
+	assert.Equal(t, personality.EmotionSad, got.Type)
+
+	// A stronger disagreeing prosody reading stays authoritative.
+	o.lastProsody = personality.EmotionState{Type: personality.EmotionHappy, Confidence: 0.8}
+	o.IngestASREmotion(personality.EmotionState{Type: personality.EmotionSad, Confidence: 0.6})
+	got, _ = o.recentProsody()
+	assert.Equal(t, personality.EmotionHappy, got.Type)
+
+	// Agreement bumps confidence modestly and marks a combined reading.
+	o.IngestASREmotion(personality.EmotionState{Type: personality.EmotionHappy, Confidence: 0.7})
+	got, _ = o.recentProsody()
+	assert.Equal(t, personality.EmotionHappy, got.Type)
+	assert.InDelta(t, 0.8, got.Confidence, 0.001)
+	assert.Equal(t, "combined", got.Source)
+
+	// Weak or neutral ASR labels are ignored.
+	o.lastProsody = personality.EmotionState{Type: personality.EmotionCalm, Confidence: 0.8}
+	o.IngestASREmotion(personality.EmotionState{Type: personality.EmotionNeutral, Confidence: 0.9})
+	o.IngestASREmotion(personality.EmotionState{Type: personality.EmotionSad, Confidence: 0.4})
+	got, _ = o.recentProsody()
+	assert.Equal(t, personality.EmotionCalm, got.Type)
+}
