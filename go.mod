@@ -1,6 +1,6 @@
 module github.com/user/mai
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/free-llms-foundation/retrieval-go v0.0.0-20260811011700-d2ae47e7ab05
