@@ -107,6 +107,7 @@ type Config struct {
 			Language     string `yaml:"language"`       // full name ("English") forces the scaffold; "auto"/"" = detect
 			Accent       string `yaml:"accent"`         // enriched [Accent='...'] tag, e.g. "indian-english"; "" = model's own
 			MaxNewTokens int    `yaml:"max_new_tokens"` // default 448
+			Enrichment   bool   `yaml:"enrichment"`     // parse Kitten's inline emotion/delivery/pause tags into the emotion side-channel; false = plain text only
 		} `yaml:"kitten"`
 
 		// Nemotron 3.5 (streaming transducer, 40 languages).
