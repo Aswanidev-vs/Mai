@@ -142,7 +142,7 @@ asr:
     # spoken text sent to the LLM is unchanged; tags are never sent as prompt
     # text. Keep false until the checkpoint's real tag vocabulary has been
     # checked on live speech (enabling logs the raw enriched transcript).
-    enrichment: false
+    enrichment: true
 
   # Nemotron 3.5 (streaming transducer, 40 languages, Hindi supported).
   # model_dir selects the latency variant; the suffix in the directory name
