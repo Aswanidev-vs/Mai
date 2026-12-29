@@ -32,7 +32,8 @@ type Models struct {
 }
 
 func (m *Models) Langs() []string { return m.langs }
-func (m *Models) hasLang(code string) bool {
+// HasLang reports whether code is one of the model's languages.
+func (m *Models) HasLang(code string) bool {
 	for _, l := range m.langs {
 		if strings.EqualFold(l, code) {
 			return true
@@ -308,7 +309,7 @@ func (e *Engine) Transcribe(samples []float32) (string, error) {
 	if model == nil {
 		return "", fmt.Errorf("tinyasr: no model for %s", lang)
 	}
-	if !model.hasLang(code) {
+	if !model.HasLang(code) {
 		// Fall back to the model's first language.
 		if len(model.langs) > 0 {
 			code = model.langs[0]
@@ -401,14 +402,14 @@ func (e *Engine) TranscribeLang(samples []float32, lang string) (string, error) 
 			lang = "en"
 		} else if e.Malayalam != nil {
 			m = e.Malayalam
-			if !m.hasLang(lang) && len(m.langs) > 0 {
+			if !m.HasLang(lang) && len(m.langs) > 0 {
 				lang = m.langs[0]
 			}
 		} else {
 			return "", fmt.Errorf("tinyasr: no model")
 		}
 	}
-	if !m.hasLang(lang) && len(m.langs) > 0 {
+	if !m.HasLang(lang) && len(m.langs) > 0 {
 		lang = m.langs[0]
 	}
 	return m.Transcribe(samples, lang, e.Cfg.Beam, e.Cfg.LowCPU)
