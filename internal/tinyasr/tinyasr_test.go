@@ -54,7 +54,7 @@ func TestTinyASR_LoadAndLangs(t *testing.T) {
 	if len(m.Langs()) != 4 {
 		t.Fatalf("want 4 langs, got %d: %v", len(m.Langs()), m.Langs())
 	}
-	if !m.hasLang("ml") {
+	if !m.HasLang("ml") {
 		t.Fatalf("expected ml in langs: %v", m.Langs())
 	}
 }
