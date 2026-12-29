@@ -144,6 +144,22 @@ func TestCoordinator_SemanticGateHolds(t *testing.T) {
 	wantState(t, c, Listening)
 }
 
+// Regression: the offline ASR path sends only VadEnd with the final text.
+// It must open the semantic gate even when no VadStart was observed (the
+// coordinator can still be Idle while the worker is decoding).
+func TestCoordinator_VadEndFromIdleOpensGate(t *testing.T) {
+	c := NewCoordinator(testConfig())
+
+	wantKinds(t, c.Observe(obsText(VadEnd, 200, "What do you think about yourself?")), HoldTurn)
+	wantState(t, c, UserTurnPending)
+
+	wantKinds(t, c.Observe(obsText(AsrPartial, 499, "")))
+	wantState(t, c, UserTurnPending)
+
+	wantKinds(t, c.Observe(obsText(AsrPartial, 500, "")), FinalizeTurn)
+	wantState(t, c, Thinking)
+}
+
 func TestCoordinator_SemanticGateFinalizes(t *testing.T) {
 	c := NewCoordinator(testConfig())
 

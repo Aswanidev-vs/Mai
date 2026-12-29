@@ -387,7 +387,10 @@ func (c *Coordinator) onSpeech(o Observation) []Command {
 
 func (c *Coordinator) onVadEnd(o Observation) []Command {
 	switch c.state {
-	case Listening, Interrupted:
+	case Idle, Listening, Interrupted:
+		// Idle is included for the offline ASR path: its worker may decode
+		// while coordinator speech observations are suppressed, so the
+		// VadEnd carrying final text can arrive before any VadStart.
 		// Interrupted included because the interrupting segment ending is
 		// what opens the gate for the next turn (§4).
 		return c.enterPending(o.At)
