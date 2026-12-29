@@ -151,3 +151,4 @@ DUPLEX_IMPLEMENTATION_PLAN.md
 /kittenasr/
 *.tzf
 *.gz
+*.wasm

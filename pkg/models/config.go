@@ -50,7 +50,7 @@ type Config struct {
 		NumThreads         int     `yaml:"num_threads"`
 	} `yaml:"vad"`
 	ASR struct {
-		// ActiveModel selects which model to use: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
+		// ActiveModel selects which model to use: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer" | "tinyasr" | "multilingual"
 		ActiveModel string `yaml:"active_model"`
 		Provider    string `yaml:"provider"` // "cpu", "cuda", "coreml", "opencl"
 		NumThreads  int    `yaml:"num_threads"`
@@ -109,6 +109,21 @@ type Config struct {
 			MaxNewTokens int    `yaml:"max_new_tokens"` // default 448
 			Enrichment   bool   `yaml:"enrichment"`     // parse Kitten's inline emotion/delivery/pause tags into the emotion side-channel; false = plain text only
 		} `yaml:"kitten"`
+
+		// TinyASR (offline, pure-Go via wazero WASM runtime; LID auto-detects
+		// language). English via en-ru-uk.tzf; Malayalam via ta-te-kn-ml.tzf.
+		TinyASR struct {
+			WASMPath            string  `yaml:"wasm"`                  // prebuilt web/tinyasr.wasm
+			ModelDir            string  `yaml:"model_dir"`             // directory holding .tzf / tinylid.bin / silero_vad.onnx
+			EnglishModel        string  `yaml:"english_model"`         // e.g. "en-ru-uk.tzf"
+			MalayalamModel      string  `yaml:"malayalam_model"`       // e.g. "ta-te-kn-ml.tzf"
+			LIDModel            string  `yaml:"lid_model"`              // e.g. "tinylid.bin"
+			VADModel            string  `yaml:"vad_model"`              // "" = reuse vad.model (silero_vad.onnx)
+			Candidates          string  `yaml:"candidates"`            // LID candidates, e.g. "en,ml"
+			ConfidenceThreshold float64 `yaml:"confidence_threshold"`  // below this, default to English
+			Beam                int     `yaml:"beam"`                  // 0 = default 4
+			LowCPU              bool    `yaml:"low_cpu"`
+		} `yaml:"tinyasr"`
 
 		// Nemotron 3.5 (streaming transducer, 40 languages).
 		// model_dir selects the latency variant (e.g. ...-560ms-... vs ...-1120ms-...);

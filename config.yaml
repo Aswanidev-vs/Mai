@@ -71,12 +71,12 @@ vad:
 
   window_size: 512
   threshold: 0.6
-  min_silence_duration: 0.5
+  min_silence_duration: 0.4
   min_speech_duration: 0.5
   max_speech_duration: 10.0
 
 asr:
-  # Active model: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer"
+  # Active model: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer" | "tinyasr" | "multilingual"
   #
   # "nemotron" is the streaming transducer: it decodes while the user is still
   # talking, so partial transcripts exist mid-sentence and a turn can end
@@ -142,7 +142,23 @@ asr:
     # spoken text sent to the LLM is unchanged; tags are never sent as prompt
     # text. Keep false until the checkpoint's real tag vocabulary has been
     # checked on live speech (enabling logs the raw enriched transcript).
-    enrichment: false
+    enrichment: true
+
+  # TinyASR (offline, pure-Go via wazero WASM runtime). Auto-detects
+  # language with tinylid.bin; English uses en-ru-uk.tzf, Malayalam uses
+  # ta-te-kn-ml.tzf. "tinyasr" uses TinyASR for both; "multilingual"
+  # keeps Kitten for English and TinyASR for Malayalam.
+  tinyasr:
+    wasm: "tinyasr/tinyasr.wasm"
+    model_dir: "tinyasr"
+    english_model: "en-ru-uk.tzf"
+    malayalam_model: "ta-te-kn-ml.tzf"
+    lid_model: "tinylid.bin"
+    vad_model: ""  # "" = reuse vad.model (silero_vad.onnx)
+    candidates: "en,ml"
+    confidence_threshold: 0.6
+    beam: 0        # 0 = default 4
+    low_cpu: false
 
   # Nemotron 3.5 (streaming transducer, 40 languages, Hindi supported).
   # model_dir selects the latency variant; the suffix in the directory name
