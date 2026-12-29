@@ -43,6 +43,7 @@ import (
 	"github.com/user/mai/internal/personality"
 	"github.com/user/mai/internal/server"
 	"github.com/user/mai/internal/session"
+	"github.com/user/mai/internal/tinyasr"
 	"github.com/user/mai/internal/tools"
 	"github.com/user/mai/internal/tools/mcp"
 	pockettts "github.com/user/mai/internal/tts/pocket"
@@ -262,6 +263,9 @@ func main() {
 	// offline ASR path can feed Kitten's enriched emotion tags into it once
 	// it is constructed in the agentic block below.
 	var orch *agent.Orchestrator
+
+	// TinyASR engine (WASM runtime) for "tinyasr"/"multilingual" modes.
+	var tinyasrEngine *tinyasr.Engine
 
 	// pendingDuplexFinalize: a VAD segment ended and the legacy loop wants
 	// to finalize; the semantic gate decides when (see duplex_adapter.go).
@@ -621,7 +625,7 @@ func main() {
 		defer sherpa.DeleteOfflineRecognizer(offlineRecognizer)
 		log.Println("[ASR] Offline Qwen3 recognizer ready")
 
-	case "kitten":
+	case "kitten", "multilingual":
 		// Collect the background preload started before KWS init; the wait
 		// here is only whatever dequant remains after KWS+VAD loads.
 		var eng *kittenasr.Pure
@@ -739,6 +743,45 @@ func main() {
 		log.Printf("[ASR] Decoupled streaming decoder worker ready (queue=%d frames)", depth)
 	}
 
+	// TinyASR (offline, WASM runtime) for "tinyasr"/"multilingual" modes.
+	// Loaded here so it is ready before decodeOffline runs; failures are
+	// non-fatal and fall back to Kitten (English) at decode time.
+	if cfg.ASR.ActiveModel == "tinyasr" || cfg.ASR.ActiveModel == "multilingual" {
+		vadModel := cfg.ASR.TinyASR.VADModel
+		if vadModel == "" {
+			vadModel = cfg.VAD.Model
+		}
+		eng, err := tinyasr.New(tinyasr.Config{
+			WASMPath:            join("", cfg.ASR.TinyASR.WASMPath),
+			ModelDir:            cfg.ASR.TinyASR.ModelDir,
+			EnglishModel:        cfg.ASR.TinyASR.EnglishModel,
+			MalayalamModel:      cfg.ASR.TinyASR.MalayalamModel,
+			LIDModel:            cfg.ASR.TinyASR.LIDModel,
+			VADModel:            vadModel,
+			Candidates:          cfg.ASR.TinyASR.Candidates,
+			ConfidenceThreshold: cfg.ASR.TinyASR.ConfidenceThreshold,
+			Beam:                uint32(cfg.ASR.TinyASR.Beam),
+			LowCPU:              cfg.ASR.TinyASR.LowCPU,
+		})
+		if err != nil {
+			log.Printf("[ASR] TinyASR failed to load: %v (falling back to Kitten/English)", err)
+		} else {
+			tinyasrEngine = eng
+			defer tinyasrEngine.Close()
+			log.Printf("[ASR] TinyASR ready (langs en=%v ml=%v)", func() []string {
+				if eng.English != nil {
+					return eng.English.Langs()
+				}
+				return nil
+			}(), func() []string {
+				if eng.Malayalam != nil {
+					return eng.Malayalam.Langs()
+				}
+				return nil
+			}())
+		}
+	}
+
 	// Initialize dual-mode fallback recognizer if enabled
 	if cfg.ASR.DualMode.Enabled && cfg.ASR.DualMode.FallbackModel != "" {
 		switch cfg.ASR.DualMode.FallbackModel {
@@ -782,7 +825,7 @@ func main() {
 	// decodeOffline transcribes one buffered utterance with whichever
 	// offline engine is active (Kitten pure-Go, or a sherpa recognizer).
 	decodeOffline := func(samples []float32) string {
-		if kittenEngine != nil {
+		if kittenEngine != nil && cfg.ASR.ActiveModel != "multilingual" {
 			if cfg.ASR.Kitten.Enrichment {
 				// Phase-0 probe + side-channel: the exact tags this INT4
 				// checkpoint emits on real speech are logged here; clean text
@@ -801,6 +844,52 @@ func main() {
 			text, err := kittenEngine.Transcribe(samples)
 			if err != nil {
 				log.Printf("[ASR] Kitten transcribe error: %v", err)
+				return ""
+			}
+			return text
+		}
+		if cfg.ASR.ActiveModel == "multilingual" {
+			// LID routes English -> Kitten (accent + enrichment), Malayalam
+			// -> TinyASR. Low confidence / failure falls back to Kitten.
+			if tinyasrEngine != nil {
+				lang, p, ok := tinyasrEngine.LID.DetectLanguage(samples, cfg.ASR.TinyASR.Candidates)
+				log.Printf("[ASR] LID -> %q (p=%.3f, ok=%v)", lang, p, ok)
+				if ok && p >= float32(cfg.ASR.TinyASR.ConfidenceThreshold) &&
+					(lang == "ml" || lang == "ta" || lang == "te" || lang == "kn") {
+					text, err := tinyasrEngine.TranscribeLang(samples, lang)
+					if err == nil && text != "" {
+						return text
+					}
+					if err != nil {
+						log.Printf("[ASR] TinyASR error: %v, falling back to Kitten", err)
+					}
+				}
+			}
+			if kittenEngine != nil {
+				if cfg.ASR.Kitten.Enrichment {
+					raw, err := kittenEngine.TranscribeEnriched(samples)
+					if err != nil {
+						log.Printf("[ASR] Kitten transcribe error: %v", err)
+						return ""
+					}
+					enr := kittenasr.ParseEnriched(raw)
+					log.Printf("[KITTEN-ENRICHED] text=%q emotions=%v delivery=%v nonverbals=%v pauses=%v emphasis=%v accent=%q",
+						enr.Text, enr.Emotions, enr.Delivery, enr.NonVerbals, enr.Pauses, enr.Emphasis, enr.Accent)
+					applyKittenEnrichment(orch, enr)
+					return enr.Text
+				}
+				text, err := kittenEngine.Transcribe(samples)
+				if err != nil {
+					log.Printf("[ASR] Kitten transcribe error: %v", err)
+					return ""
+				}
+				return text
+			}
+		}
+		if cfg.ASR.ActiveModel == "tinyasr" && tinyasrEngine != nil {
+			text, err := tinyasrEngine.Transcribe(samples)
+			if err != nil {
+				log.Printf("[ASR] TinyASR transcribe error: %v", err)
 				return ""
 			}
 			return text
