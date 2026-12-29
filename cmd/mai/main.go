@@ -748,6 +748,21 @@ func main() {
 		log.Printf("[ASR] Decoupled streaming decoder worker ready (queue=%d frames)", depth)
 	}
 
+	// TinyASR streaming (WASM runtime) for "tinyasr" mode. Uses TinyASR's
+	// live session API for partials + end-of-turn detection instead of the
+	// buffered file API. LID runs on the first ~2 s of speech, then the
+	// session streams.
+	var tinyasrStreaming *tinyasrStreamingASR
+	if tinyasrEngine != nil && cfg.ASR.ActiveModel == "tinyasr" {
+		depth := cfg.ASR.Pipeline.ASRQueueDepth
+		if depth <= 0 {
+			depth = defaultASRQueueDepth
+		}
+		tinyasrStreaming = newTinyASRStreamingASR(tinyasrEngine, depth)
+		defer tinyasrStreaming.Stop()
+		log.Printf("[ASR] TinyASR streaming decoder ready (queue=%d frames)", depth)
+	}
+
 	// TinyASR (offline, WASM runtime) for "tinyasr"/"multilingual" modes.
 	// Loaded here so it is ready before decodeOffline runs; failures are
 	// non-fatal and fall back to Kitten (English) at decode time.
@@ -2400,6 +2415,9 @@ func main() {
 		} else if recognizer != nil && asrStream != nil {
 			recognizer.Reset(asrStream)
 		}
+		if tinyasrStreaming != nil {
+			tinyasrStreaming.Reset()
+		}
 		if offlineWorker != nil {
 			// Bump the generation so a decode still in flight for the
 			// abandoned turn is discarded by the worker and by
@@ -2415,6 +2433,30 @@ func main() {
 		lastVoiceAt = time.Now()
 		lastASRTextAt = time.Now()
 		turnStartedAt = time.Time{}
+	}
+
+	// submitTinyASRFrame queues audio for the TinyASR streaming session.
+	submitTinyASRFrame := func(samples []float32, speech bool) {
+		if tinyasrStreaming == nil {
+			return
+		}
+		if !asrGateActive {
+			asrPreRoll = append(asrPreRoll, append([]float32(nil), samples...))
+			if len(asrPreRoll) > asrPreRollFrames {
+				asrPreRoll = asrPreRoll[len(asrPreRoll)-asrPreRollFrames:]
+			}
+			if !speech {
+				return
+			}
+			for _, f := range asrPreRoll {
+				tinyasrStreaming.Submit(f)
+			}
+			asrPreRoll = asrPreRoll[:0]
+			asrGateActive = true
+			asrGateSilenceFrames = 0
+			return
+		}
+		tinyasrStreaming.Submit(samples)
 	}
 
 	// submitASRFrame queues audio for the streaming decoder. It is the only
@@ -2501,6 +2543,20 @@ func main() {
 	// Silero's 0.5s silence — duplicating the text and cutting the speaker off
 	// mid-sentence.
 	finalizeTurn = func() {
+		// TinyASR streaming: finish the session to get final text.
+		if tinyasrStreaming != nil {
+			tinyasrStreaming.Finish()
+			for i := 0; i < 20; i++ {
+				snap := tinyasrStreaming.Snapshot()
+				if snap.Endpoint {
+					if snap.Text != "" {
+						sessionText = snap.Text
+					}
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		if !turnStartedAt.IsZero() {
 			observability.RecordStage("asr", time.Since(turnStartedAt))
 		}
@@ -2614,6 +2670,34 @@ func main() {
 		return snap.Text, false
 	}
 
+	// pollTinyASR publishes the TinyASR streaming session's latest partial
+	// and reports whether an end-of-turn was detected.
+	pollTinyASR := func() (string, bool) {
+		if tinyasrStreaming == nil {
+			return "", false
+		}
+		if dropped := tinyasrStreaming.Dropped(); dropped > 0 && time.Since(lastASRDropLog) >= 10*time.Second {
+			lastASRDropLog = time.Now()
+			log.Printf("[TinyASR] Decoder queue pressure: %d frame(s) dropped.", dropped)
+		}
+		snap := tinyasrStreaming.Snapshot()
+		if snap.Generation != tinyasrStreaming.Generation() {
+			return "", false
+		}
+		if snap.Text != lastText {
+			lastText = snap.Text
+			lastASRTextAt = time.Now()
+			if snap.Text != "" {
+				log.Printf("[TinyASR] Live: %s", snap.Text)
+				publishASRTranscript(bus, snap.Text, false)
+			}
+		}
+		if snap.Endpoint {
+			return snap.Text, true
+		}
+		return snap.Text, false
+	}
+
 	// pollOfflineASR mirrors pollASR for the offline worker: it reports the
 	// pending job's decoded text once the worker has finished. current is
 	// false when the submitted generation has been superseded (resetASR
@@ -2644,6 +2728,9 @@ func main() {
 		// This matters for the browser mic, which bypasses the local wake
 		// state; the local path has already enabled it at wake detection.
 		streaming.SetEndpointEnabled(true)
+		if tinyasrStreaming != nil {
+			tinyasrStreaming.SetEndpointEnabled(true)
+		}
 		// Keep the recent-audio ring current during listening too. The
 		// offline fallback uses it to recover the prefix before a VAD segment
 		// ends; TTS playback never reaches this branch, so the ring cannot
@@ -2723,7 +2810,35 @@ func main() {
 				finalizeTurn()
 				return
 			}
-		} else if offlineRecognizer != nil || kittenEngine != nil {
+		} else if tinyasrStreaming != nil {
+			// TinyASR streaming: push frames, publish partials, finalize on
+			// end-of-turn or VAD silence.
+			submitTinyASRFrame(samples, vadSpeech || frameRMS > 0.004)
+			text, endpoint := pollTinyASR()
+			if text != "" && turnStartedAt.IsZero() {
+				turnStartedAt = now
+			}
+			if endpoint {
+				log.Printf("\n[TinyASR] Endpoint detected, finalizing (text=%q)", text)
+				sessionText = text
+				finalizeTurn()
+				return
+			}
+			if text != "" &&
+				now.Sub(lastVoiceAt) >= vadEndpointSilence &&
+				now.Sub(lastASRTextAt) >= 300*time.Millisecond {
+				log.Printf("\n[TinyASR] VAD endpoint backstop, finalizing (text=%q)", text)
+				sessionText = text
+				finalizeTurn()
+				return
+			}
+			if text != "" && !turnStartedAt.IsZero() && now.Sub(turnStartedAt) >= maxTurnDuration {
+				log.Printf("\n[TinyASR] Max turn duration reached, finalizing (text=%q)", text)
+				sessionText = text
+				finalizeTurn()
+				return
+			}
+		} else if offlineRecognizer != nil || kittenEngine != nil || tinyasrEngine != nil {
 			// Offline decode runs on offlineWorker; this goroutine only
 			// submits a copy of the buffered utterance and polls the
 			// result per frame, exactly as pollASR polls the streaming
@@ -2936,6 +3051,9 @@ func main() {
 		resetASR()
 		state = StateListening
 		streaming.SetEndpointEnabled(true)
+		if tinyasrStreaming != nil {
+			tinyasrStreaming.SetEndpointEnabled(true)
+		}
 		sessionText = ""
 		lastVoiceAt = time.Now()
 		turnStartedAt = time.Time{}
@@ -3106,6 +3224,9 @@ func main() {
 			resetVAD()
 			if state == StateListening {
 				streaming.SetEndpointEnabled(true)
+				if tinyasrStreaming != nil {
+					tinyasrStreaming.SetEndpointEnabled(true)
+				}
 			}
 		}
 
@@ -3461,6 +3582,9 @@ func main() {
 						lastVoiceAt = time.Now()
 						state = StateListening
 						streaming.SetEndpointEnabled(true)
+						if tinyasrStreaming != nil {
+							tinyasrStreaming.SetEndpointEnabled(true)
+						}
 
 						if streaming == nil {
 							preBuffer := make([]float32, lookbackSize)
@@ -3548,6 +3672,9 @@ func main() {
 				// TTS agree about the turn from the first frame.
 				state = StateListening
 				streaming.SetEndpointEnabled(true)
+				if tinyasrStreaming != nil {
+					tinyasrStreaming.SetEndpointEnabled(true)
+				}
 				turnStartedAt = time.Time{}
 				// A greeting is only skipped when the decoder already heard
 				// more than the wake word; keep the existing text and let
