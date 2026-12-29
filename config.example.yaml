@@ -76,7 +76,7 @@ vad:
   max_speech_duration: 10.0
 
 asr:
-  # Active model: "qwen3" | "nemotron" | "omnilingual" | "transducer"
+  # Active model: "qwen3" | "kitten" | "nemotron" | "omnilingual" | "transducer" | "tinyasr" | "multilingual"
   #
   # "nemotron" is the streaming transducer: it decodes while the user is still
   # talking, so partial transcripts exist mid-sentence and a turn can end
@@ -171,6 +171,22 @@ asr:
     model: "model.int8.onnx"
     tokens: "tokens.txt"
     language: "auto"
+
+  # TinyASR (offline, pure-Go via wazero WASM runtime). Auto-detects
+  # language with tinylid.bin; English uses en-ru-uk.tzf, Malayalam uses
+  # ta-te-kn-ml.tzf. "tinyasr" uses TinyASR for both; "multilingual"
+  # keeps Kitten for English and TinyASR for Malayalam.
+  tinyasr:
+    wasm: "tinyasr/tinyasr.wasm"
+    model_dir: "tinyasr"
+    english_model: "en-ru-uk.tzf"
+    malayalam_model: "ta-te-kn-ml.tzf"
+    lid_model: "tinylid.bin"
+    vad_model: ""  # "" = reuse vad.model (silero_vad.onnx)
+    candidates: "en,ml"
+    confidence_threshold: 0.6
+    beam: 0        # 0 = default 4
+    low_cpu: false
 
   # Transducer (Zipformer, Conformer, etc.)
   transducer:
