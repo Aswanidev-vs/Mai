@@ -3629,11 +3629,24 @@ func main() {
 						}
 
 						if streaming == nil && tinyasrStreaming == nil {
-							preBuffer := make([]float32, lookbackSize)
-							for i := 0; i < lookbackSize; i++ {
-								preBuffer[i] = lookbackBuffer[(lookbackIdx+i)%lookbackSize]
+							// The completed VAD segment is the complete first
+							// answer. Submit that exact audio now: leaving it
+							// only in sessionSamples would wait for another
+							// VAD segment, making the user repeat themselves.
+							// Copy because Pop may release segment storage.
+							utterance := append([]float32(nil), segment.Samples...)
+							if offlineWorker != nil && len(utterance) > 0 {
+								offlineGen = offlineWorker.Submit(utterance)
+								offlinePending = true
+								offlineForced = false
+								sessionSamples = nil
+							} else {
+								preBuffer := make([]float32, lookbackSize)
+								for i := 0; i < lookbackSize; i++ {
+									preBuffer[i] = lookbackBuffer[(lookbackIdx+i)%lookbackSize]
+								}
+								sessionSamples = append(preBuffer, lastChunk...)
 							}
-							sessionSamples = append(preBuffer, lastChunk...)
 						}
 						return
 					}
@@ -3722,6 +3735,17 @@ func main() {
 				streaming.SetEndpointEnabled(true)
 				if tinyasrStreaming != nil {
 					tinyasrStreaming.SetEndpointEnabled(true)
+				}
+				if streaming == nil && tinyasrStreaming == nil && offlineWorker != nil {
+					// Offline ASR receives no pre-wake frames through the
+					// streaming gate. Seed it from the lookback ring so a
+					// command spoken immediately after the wake phrase is
+					// transcribed without requiring a repetition.
+					sessionSamples = sessionSamples[:0]
+					for i := 0; i < lookbackSize; i++ {
+						sessionSamples = append(sessionSamples, lookbackBuffer[(lookbackIdx+i)%lookbackSize])
+					}
+					prosodySamples = append(prosodySamples[:0], sessionSamples...)
 				}
 				turnStartedAt = time.Time{}
 				// A greeting is only skipped when the decoder already heard
