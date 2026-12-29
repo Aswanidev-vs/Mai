@@ -6,6 +6,10 @@ import (
 	"os"
 )
 
+// ReadWav reads a 16-bit PCM RIFF wav and returns mono float32 samples.
+// Exported for reuse by other packages (e.g. tinyasr tests).
+func ReadWav(path string) ([]float32, error) { return readWav(path) }
+
 // readWav reads a 16-bit PCM RIFF wav and returns mono float32 samples.
 func readWav(path string) ([]float32, error) {
 	data, err := os.ReadFile(path)
