@@ -2394,6 +2394,40 @@ func main() {
 		asrPreRollFrames = 12 // ~300ms at 25ms
 		asrTailFrames    = 64 // ~1.6s at 25ms, enough for rule2
 	)
+
+	// Follow-up pre-roll: during the post-reply window the wake-word state
+	// still feeds the streaming gate, but the gate's silence tail can close
+	// and discard the start of a short answer before the follow-up VAD
+	// segment confirms it. Keep the most recent speech-shaped audio so the
+	// transition into Listening can replay the actual utterance instead of
+	// requiring the user to repeat it.
+	followUpPreRoll := make([][]float32, 0, 16)
+	const followUpPreRollFrames = 80 // ~2s at 25ms
+
+	var submitASRFrame func(samples []float32, speech bool)
+	var submitTinyASRFrame func(samples []float32, speech bool)
+
+	captureFollowUpFrame := func(samples []float32, speechEnergy bool) {
+		if !speechEnergy {
+			return
+		}
+		followUpPreRoll = append(followUpPreRoll, append([]float32(nil), samples...))
+		if len(followUpPreRoll) > followUpPreRollFrames {
+			followUpPreRoll = followUpPreRoll[len(followUpPreRoll)-followUpPreRollFrames:]
+		}
+	}
+
+	replayFollowUpPreRoll := func() {
+		// The submit closures are declared below; replay runs after they
+		// exist because Go closures capture these variables by reference.
+		for _, f := range followUpPreRoll {
+			submitASRFrame(f, true)
+			submitTinyASRFrame(f, true)
+		}
+		asrGateActive = true
+		asrGateSilenceFrames = 0
+	}
+
 	lastVoiceAt := time.Now()
 	lastASRTextAt := time.Now()
 	turnStartedAt := time.Time{}
@@ -2430,13 +2464,14 @@ func main() {
 		asrGateActive = false
 		asrGateSilenceFrames = 0
 		asrPreRoll = asrPreRoll[:0]
+		followUpPreRoll = followUpPreRoll[:0]
 		lastVoiceAt = time.Now()
 		lastASRTextAt = time.Now()
 		turnStartedAt = time.Time{}
 	}
 
 	// submitTinyASRFrame queues audio for the TinyASR streaming session.
-	submitTinyASRFrame := func(samples []float32, speech bool) {
+	submitTinyASRFrame = func(samples []float32, speech bool) {
 		if tinyasrStreaming == nil {
 			return
 		}
@@ -2463,7 +2498,7 @@ func main() {
 	// place the capture path touches ASR, so the fast path is a copy plus a
 	// non-blocking channel send. Offline recognizers use sessionSamples and
 	// leave streaming nil, in which case this is a no-op.
-	submitASRFrame := func(samples []float32, speech bool) {
+	submitASRFrame = func(samples []float32, speech bool) {
 		if streaming == nil {
 			return
 		}
@@ -3563,6 +3598,12 @@ func main() {
 					}
 				}
 
+				// Keep the actual follow-up utterance start. The completed
+				// VAD segment is only evidence that speech happened; by the
+				// time it exists, the 25ms frame and short ASR pre-roll may
+				// already have been gated out or reset.
+				captureFollowUpFrame(samples, rms > 0.004)
+
 				if !vadDetector.IsEmpty() {
 					// The VAD reports a segment only after speech ends, so the
 					// current 25ms frame is usually silence by then. Measure the
@@ -3575,10 +3616,11 @@ func main() {
 					if segmentRMS > 0.001 {
 						log.Printf("[FOLLOW-UP] Speech detected (segment level %.4f)! Skipping wake word.", segmentRMS)
 						publishPhase(bus, "listening")
-						// Preserve whatever the streaming decoder already
-						// heard. Resetting here used to throw away the first
-						// word of a follow-up.
-						submitASRFrame(samples, true)
+						// Replay the retained speech-shaped audio into the
+						// active ASR paths. This preserves the first answer
+						// if the user spoke before the follow-up state or
+						// ASR gate opened, instead of making them repeat it.
+						replayFollowUpPreRoll()
 						lastVoiceAt = time.Now()
 						state = StateListening
 						streaming.SetEndpointEnabled(true)
@@ -3586,7 +3628,7 @@ func main() {
 							tinyasrStreaming.SetEndpointEnabled(true)
 						}
 
-						if streaming == nil {
+						if streaming == nil && tinyasrStreaming == nil {
 							preBuffer := make([]float32, lookbackSize)
 							for i := 0; i < lookbackSize; i++ {
 								preBuffer[i] = lookbackBuffer[(lookbackIdx+i)%lookbackSize]
@@ -3603,6 +3645,10 @@ func main() {
 				lookbackIdx = (lookbackIdx + 1) % lookbackSize
 			}
 
+			if inFollowUpWindow {
+				captureFollowUpFrame(samples, rms > 0.004)
+			}
+
 			kwsStream.AcceptWaveform(16000, samples)
 			if atomic.LoadInt32(&ttsPlaying) == 0 {
 				// Feed the decoder through the same VAD/energy gate used by
@@ -3610,11 +3656,13 @@ func main() {
 				// prefix: KWS confirmation is often 20-300ms late, and the
 				// ASR stream must already contain those words when it fires.
 				submitASRFrame(samples, rms > 0.004)
+				submitTinyASRFrame(samples, rms > 0.004)
 				if rms > 0.004 {
 					lastVoiceAt = time.Now()
 				}
 				// Keep the live caption current while KWS is still confirming.
 				pollASR()
+				pollTinyASR()
 			}
 
 			// Dropped-frames is part of the standing status line, not just a debug

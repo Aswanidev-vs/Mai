@@ -71,7 +71,7 @@ vad:
 
   window_size: 512
   threshold: 0.6
-  min_silence_duration: 0.5
+  min_silence_duration: 0.4
   min_speech_duration: 0.5
   max_speech_duration: 10.0
 
