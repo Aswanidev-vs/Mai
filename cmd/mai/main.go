@@ -693,6 +693,11 @@ func main() {
 		defer sherpa.DeleteOfflineRecognizer(offlineRecognizer)
 		log.Println("[ASR] Offline Omnilingual recognizer ready (1600+ languages)")
 
+	case "tinyasr":
+		// TinyASR (WASM runtime) is loaded in the block below; no sherpa
+		// recognizer is needed. Transcription runs on the offline worker.
+		log.Println("[ASR] Offline TinyASR recognizer ready (wazero WASM)")
+
 	case "transducer":
 		asrConfig := sherpa.OnlineRecognizerConfig{}
 		asrConfig.FeatConfig = sherpa.FeatureConfig{SampleRate: 16000, FeatureDim: 80}
@@ -935,7 +940,7 @@ func main() {
 	// Stop runs before the deferred DeleteOfflineRecognizer above frees the
 	// recognizer this worker's decode func closes over.
 	var offlineWorker *offlineASRWorker
-	if offlineRecognizer != nil || kittenEngine != nil {
+	if offlineRecognizer != nil || kittenEngine != nil || tinyasrEngine != nil {
 		offlineWorker = newOfflineASRWorker(decodeOffline, defaultOfflineASRQueueDepth)
 		defer offlineWorker.Stop()
 		log.Printf("[ASR] Decoupled offline decoder worker ready (queue=%d jobs)", defaultOfflineASRQueueDepth)
