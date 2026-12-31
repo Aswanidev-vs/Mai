@@ -8,8 +8,10 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='9' fill='none' stroke='%23a8335c' stroke-width='2'/%3E%3Ccircle cx='12' cy='12' r='3' fill='%236b47bd'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Karla:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400;1,6..72,500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Karla:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400;1,6..72,500&display=swap" rel="stylesheet">
+  <script>document.documentElement.classList.add('js');</script>
   <link rel="stylesheet" href="css/style.css">
+  <noscript><style>.reveal{opacity:1;transform:none;transition:none;}</style></noscript>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -40,13 +42,13 @@
   </header>
 
   <main id="main">
-    <!-- Opening spread: her portrait as a pinned print, beside a letter -->
-    <section class="spread" id="top" aria-labelledby="heroTitle">
-      <div class="wrap spread-grid">
-        <div class="spread-copy">
-          <p class="margin-note"><span class="folio">01</span> a letter from your machine</p>
+    <!-- Opening stage: Mai as a luminous aperture -->
+    <section class="stage" id="top" aria-labelledby="heroTitle">
+      <div class="stage-atmosphere" aria-hidden="true"></div>
+      <div class="wrap stage-grid">
+        <div class="stage-copy">
           <h1 class="display hero-title" id="heroTitle">Not a chatbot.<br>A <em>companion</em> that thinks with you.</h1>
-          <p class="lede">Mai runs entirely on your machine. She hears you, reasons, and acts — in a room that has no wire to the outside world.</p>
+          <p class="lede">Mai runs entirely on your machine. She hears you, reasons, and acts &mdash; in a room that has no wire to the outside world.</p>
           <div class="actions">
             <button class="btn btn-primary" id="wakeBtn" type="button">
               <span class="btn-dot" aria-hidden="true"></span>
@@ -61,22 +63,22 @@
           </dl>
         </div>
 
-        <figure class="print-frame" id="printFrame">
-          <div class="tape tape-l" aria-hidden="true"></div>
-          <div class="tape tape-r" aria-hidden="true"></div>
+        <figure class="aperture" id="aperture">
+          <div class="aperture-glow" aria-hidden="true"></div>
+          <div class="aperture-ring" aria-hidden="true"></div>
           <img src="mai-pfp-github.png" alt="Mai, an anime-style AI companion with dark hair, violet eyes, and a rose ribbon" width="440" height="440">
-          <figcaption class="mono">mai.vrm · local companion</figcaption>
+          <figcaption class="mono">mai.vrm &middot; local companion</figcaption>
         </figure>
       </div>
 
-      <!-- The one operated moment: one voice ribbon, one state machine -->
+      <!-- The one operated moment -->
       <div class="wrap">
-        <div class="letter-sheet transcript" id="transcript" data-state="idle" aria-live="polite">
-          <div class="sheet-head">
+        <div class="console" id="transcript" data-state="idle" aria-live="polite">
+          <div class="console-head">
             <span class="mono state" id="stateLabel" data-live="idle">idle</span>
             <span class="mono local">runs local</span>
           </div>
-          <p class="line"><span class="who mono">you</span><span id="youText">Say “Mai” to wake her, or press the button above.</span></p>
+          <p class="line"><span class="who mono">you</span><span id="youText">Say &ldquo;Mai&rdquo; to wake her, or press the button above.</span></p>
           <p class="line line-mai"><span class="who mono">mai</span><span id="maiText"><span class="caret" aria-hidden="true"></span></span></p>
           <div class="ribbon-wrap">
             <svg class="ribbon" id="ribbon" viewBox="0 0 1000 56" preserveAspectRatio="none" role="img" aria-label="Voice ribbon showing Mai's current state">
@@ -88,106 +90,118 @@
       </div>
     </section>
 
-    <!-- Margin notes: capabilities as an annotated ledger -->
+    <!-- Capabilities: an open ledger, not cards -->
     <section class="section" id="letter" aria-labelledby="letterTitle">
       <div class="wrap">
         <header class="head">
-          <p class="margin-note"><span class="folio">02</span> what is in the envelope</p>
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>02 &middot; what she carries</p>
           <h2 class="display h2" id="letterTitle">A voice, a presence,<br>and a machine that obeys.</h2>
         </header>
 
-        <div class="notes">
-          <article class="note note-lead">
+        <div class="ledger">
+          <article class="entry reveal">
             <span class="mono index">01 / voice</span>
-            <h3>Voice interaction that feels real</h3>
-            <p>Offline streaming ASR, emotion-aware TTS and a lip-synced character. Speak naturally — she adapts her tone to how you sound. Stressed? She slows down. Excited? She matches you.</p>
-            <p class="mono tags">Sherpa-ONNX · Silero VAD · Pocket TTS · Kitten ASR</p>
-            <div class="mini-ribbon" aria-hidden="true"><svg viewBox="0 0 300 32" preserveAspectRatio="none"><path d="M0 16 Q 18 4, 36 16 T 72 16 T 108 16 T 144 16 T 180 16 T 216 16 T 252 16 T 300 16"/></svg></div>
+            <div class="entry-body">
+              <h3>Voice interaction that feels real</h3>
+              <p>Offline streaming ASR, emotion-aware TTS and a lip-synced character. Speak naturally &mdash; she adapts her tone to how you sound. Stressed? She slows down. Excited? She matches you.</p>
+              <p class="mono tags">Sherpa-ONNX &middot; Silero VAD &middot; Pocket TTS &middot; Kitten ASR</p>
+            </div>
+            <div class="entry-ribbon" aria-hidden="true"><svg viewBox="0 0 300 32" preserveAspectRatio="none"><path d="M0 16 Q 18 4, 36 16 T 72 16 T 108 16 T 144 16 T 180 16 T 216 16 T 252 16 T 300 16"/></svg></div>
           </article>
 
-          <article class="note note-presence">
+          <article class="entry reveal">
             <span class="mono index">02 / presence</span>
-            <h3>3D companion with a pulse</h3>
-            <p>A real-time VRM character with breathing, eye saccades, micro-expressions and mouse-tracking gaze. She blinks and fidgets — a living presence, not a static avatar.</p>
-            <div class="mini-stamps" aria-hidden="true"><span></span><span></span><span></span></div>
+            <div class="entry-body">
+              <h3>3D companion with a pulse</h3>
+              <p>A real-time VRM character with breathing, eye saccades, micro-expressions and mouse-tracking gaze. She blinks and fidgets &mdash; a living presence, not a static avatar.</p>
+            </div>
+            <div class="entry-stamps" aria-hidden="true"><span></span><span></span><span></span></div>
           </article>
 
-          <article class="note">
+          <article class="entry reveal">
             <span class="mono index">03 / privacy</span>
-            <h3>Zero data leaves your machine</h3>
-            <p>No cloud, no telemetry, no API keys. Your voice and conversations stay on your hardware, processed by local models.</p>
+            <div class="entry-body">
+              <h3>Zero data leaves your machine</h3>
+              <p>No cloud, no telemetry, no API keys. Your voice and conversations stay on your hardware, processed by local models.</p>
+            </div>
           </article>
 
-          <article class="note">
+          <article class="entry reveal">
             <span class="mono index">04 / action</span>
-            <h3>She acts, not just answers</h3>
-            <p>Function calling, app automation, UI control, web search and file management. She opens Chrome, sends the message, pulls up the file.</p>
+            <div class="entry-body">
+              <h3>She acts, not just answers</h3>
+              <p>Function calling, app automation, UI control, web search and file management. She opens Chrome, sends the message, pulls up the file.</p>
+            </div>
           </article>
 
-          <article class="note">
+          <article class="entry reveal">
             <span class="mono index">05 / memory</span>
-            <h3>Memory that actually works</h3>
-            <p>A working buffer for context, episodic SQLite for history, semantic vectors for recall, procedural patterns for skills.</p>
+            <div class="entry-body">
+              <h3>Memory that actually works</h3>
+              <p>A working buffer for context, episodic SQLite for history, semantic vectors for recall, procedural patterns for skills.</p>
+            </div>
           </article>
 
-          <article class="note note-wide">
+          <article class="entry entry-wide reveal">
             <span class="mono index">06 / anticipation</span>
-            <h3>She learns the shape of your day</h3>
-            <p>Pattern learning from your habits: time-of-day routines, frequent apps, recurring topics. After a while she knows what you need before you ask.</p>
+            <div class="entry-body">
+              <h3>She learns the shape of your day</h3>
+              <p>Pattern learning from your habits: time-of-day routines, frequent apps, recurring topics. After a while she knows what you need before you ask.</p>
+            </div>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- Pipeline: one ribbon crossing five real stages -->
+    <!-- Pipeline -->
     <section class="section how" id="how-it-works" aria-labelledby="howTitle">
       <div class="wrap">
         <header class="head">
-          <p class="margin-note"><span class="folio">03</span> how the letter travels</p>
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>03 &middot; how the letter travels</p>
           <h2 class="display h2" id="howTitle">From voice to action on one machine.</h2>
         </header>
 
-        <ol class="strip">
-          <li class="step">
+        <ol class="pipeline">
+          <li class="step reveal">
             <span class="mono num">01</span>
             <h3>You speak</h3>
-            <p>“Mai, open Chrome and search for Go concurrency patterns.”</p>
+            <p>&ldquo;Mai, open Chrome and search for Go concurrency patterns.&rdquo;</p>
             <span class="mono tech">16 kHz audio</span>
           </li>
-          <li class="step">
+          <li class="step reveal">
             <span class="mono num">02</span>
             <h3>Wake &amp; segment</h3>
             <p>A wake-word spotter opens the turn; Silero VAD finds the edges of your speech.</p>
-            <span class="mono tech">KWS · Silero VAD</span>
+            <span class="mono tech">KWS &middot; Silero VAD</span>
           </li>
-          <li class="step">
+          <li class="step reveal">
             <span class="mono num">03</span>
             <h3>She listens</h3>
             <p>DPDFNet clears room noise, echo cancellation removes her own voice, Kitten writes down your words.</p>
-            <span class="mono tech">DPDFNet · AEC · Kitten</span>
+            <span class="mono tech">DPDFNet &middot; AEC &middot; Kitten</span>
           </li>
-          <li class="step">
+          <li class="step reveal">
             <span class="mono num">04</span>
             <h3>She plans</h3>
             <p>A local LLM reasons over your persona, memory and tools, then streams the reply sentence by sentence.</p>
-            <span class="mono tech">Ollama · ReAct</span>
+            <span class="mono tech">Ollama &middot; ReAct</span>
           </li>
-          <li class="step">
+          <li class="step reveal">
             <span class="mono num">05</span>
             <h3>She replies</h3>
             <p>Pocket TTS speaks in a cloned voice while the VRM character moves her lips and expression with the audio.</p>
-            <span class="mono tech">Pocket TTS · VRM</span>
+            <span class="mono tech">Pocket TTS &middot; VRM</span>
           </li>
         </ol>
       </div>
     </section>
 
-    <!-- Transcribed command card -->
+    <!-- Terminal -->
     <section class="section code-section" aria-labelledby="codeTitle">
       <div class="wrap">
-        <p class="margin-note"><span class="folio">04</span> open it yourself</p>
+        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>04 &middot; open it yourself</p>
         <h2 class="sr-only" id="codeTitle">Run Mai locally</h2>
-        <div class="terminal">
+        <div class="terminal reveal">
           <div class="terminal-head">
             <span class="mono">local shell</span>
             <button class="mono copy" id="copyBtn" type="button" aria-live="polite">Copy</button>
@@ -199,33 +213,35 @@
 <span class="c-comment"># run with the companion UI</span>
 <span class="c-prompt">$</span> ./mai.exe --companion
 
-<span class="c-comment"># open http://localhost:8080, then say “Mai”</span></code></pre>
+<span class="c-comment"># open http://localhost:8080, then say &ldquo;Mai&rdquo;</span></code></pre>
         </div>
       </div>
     </section>
 
-    <!-- Compare: honest differences, no invented numbers -->
+    <!-- Compare -->
     <section class="section" id="compare" aria-labelledby="compareTitle">
       <div class="wrap">
         <header class="head">
-          <p class="margin-note"><span class="folio">05</span> the difference</p>
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>05 &middot; the difference</p>
           <h2 class="display h2" id="compareTitle">Why Mai, not the usual suspects.</h2>
         </header>
 
-        <table class="table">
-          <caption class="sr-only">Mai compared with cloud assistants</caption>
-          <thead>
-            <tr><th scope="col">Concern</th><th scope="col" class="col-mai">Mai</th><th scope="col">Cloud assistants</th></tr>
-          </thead>
-          <tbody>
-            <tr><th scope="row">Privacy</th><td class="col-mai">100% offline</td><td>Audio sent to servers</td></tr>
-            <tr><th scope="row">Network hop</th><td class="col-mai">None — local inference</td><td>Round-trip to a data centre</td></tr>
-            <tr><th scope="row">Ongoing cost</th><td class="col-mai">No subscription or metering</td><td>Subscription or per-use fees</td></tr>
-            <tr><th scope="row">Voice cloning</th><td class="col-mai">Built in with a short voice reference</td><td>Expensive or unavailable</td></tr>
-            <tr><th scope="row">Customizability</th><td class="col-mai">Swap LLMs, voices, wake words</td><td>Locked to a vendor</td></tr>
-            <tr><th scope="row">Companion</th><td class="col-mai">Live VRM with aliveness</td><td>Static text UI</td></tr>
-          </tbody>
-        </table>
+        <div class="table-wrap reveal">
+          <table class="table">
+            <caption class="sr-only">Mai compared with cloud assistants</caption>
+            <thead>
+              <tr><th scope="col">Concern</th><th scope="col" class="col-mai">Mai</th><th scope="col">Cloud assistants</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Privacy</th><td class="col-mai">100% offline</td><td>Audio sent to servers</td></tr>
+              <tr><th scope="row">Network hop</th><td class="col-mai">None &mdash; local inference</td><td>Round-trip to a data centre</td></tr>
+              <tr><th scope="row">Ongoing cost</th><td class="col-mai">No subscription or metering</td><td>Subscription or per-use fees</td></tr>
+              <tr><th scope="row">Voice cloning</th><td class="col-mai">Built in with a short voice reference</td><td>Expensive or unavailable</td></tr>
+              <tr><th scope="row">Customizability</th><td class="col-mai">Swap LLMs, voices, wake words</td><td>Locked to a vendor</td></tr>
+              <tr><th scope="row">Companion</th><td class="col-mai">Live VRM with aliveness</td><td>Static text UI</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -233,7 +249,7 @@
     <section class="section cta" id="get-started" aria-labelledby="ctaTitle">
       <div class="wrap cta-in">
         <div class="cta-copy">
-          <p class="margin-note"><span class="folio">06</span> come say hello</p>
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>06 &middot; come say hello</p>
           <h2 class="display cta-title" id="ctaTitle">Ready to meet Mai?</h2>
           <p class="lede">Open source, MIT licensed, and built for the hardware you already own.</p>
           <div class="actions">
@@ -241,9 +257,8 @@
             <a class="btn btn-ghost" href="https://github.com/Aswanidev-vs/mai#readme" target="_blank" rel="noopener">Read the docs</a>
           </div>
         </div>
-        <figure class="print-frame print-sm" aria-hidden="true">
-          <div class="tape tape-l"></div>
-          <div class="tape tape-r"></div>
+        <figure class="aperture aperture-sm" aria-hidden="true">
+          <div class="aperture-glow" aria-hidden="true"></div>
           <img src="mai-pfp-github.png" alt="" width="220" height="220">
           <figcaption class="mono">see you on your desktop</figcaption>
         </figure>
@@ -262,6 +277,16 @@
     </div>
   </footer>
 
-  <script src="js/main.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/SplitText.min.js"></script>
+  <!-- GSAP motion layer (progressive enhancement; content stays visible without it) -->
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js" defer></script>
+  <!-- SplitText is a Club GreenSock plugin; not available on the public CDN.
+       motion.js falls back to whole-element reveals when it is absent. -->
+  <script src="js/main.js" defer></script>
+  <script src="js/motion.js" defer></script>
+  <script src="js/motion.js"></script>
 </body>
 </html>

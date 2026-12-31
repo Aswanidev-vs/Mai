@@ -1,4 +1,4 @@
-/* Mai — one letter, one voice ribbon, one state machine. No framework. */
+/* Mai — one aperture, one voice ribbon, one state machine. No framework. */
 (function () {
   'use strict';
 
@@ -12,18 +12,20 @@
     toggle.setAttribute('aria-expanded', String(open));
     toggle.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
   }
-  toggle.addEventListener('click', function () {
-    setMenu(!links.classList.contains('is-open'));
-  });
-  links.addEventListener('click', function (event) {
-    if (event.target.closest('a')) setMenu(false);
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape') setMenu(false);
-  });
-  window.addEventListener('resize', function () {
-    if (window.innerWidth > 640) setMenu(false);
-  });
+  if (toggle && links) {
+    toggle.addEventListener('click', function () {
+      setMenu(!links.classList.contains('is-open'));
+    });
+    links.addEventListener('click', function (event) {
+      if (event.target.closest('a')) setMenu(false);
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') setMenu(false);
+    });
+    window.addEventListener('resize', function () {
+      if (window.innerWidth > 640) setMenu(false);
+    });
+  }
 
   /* --- Voice ribbon: the single signal family, driven by the demo state --- */
   var wakeBtn = document.getElementById('wakeBtn');
@@ -56,6 +58,7 @@
   }
 
   function drawRibbon() {
+    if (!ribbonPath) return;
     var width = 1000;
     var mid = 28;
     var d = '';
@@ -79,14 +82,15 @@
   }
 
   function setState(name) {
+    if (!transcript) return;
     transcript.setAttribute('data-state', name);
-    stateLabel.textContent = name;
-    stateLabel.setAttribute('data-live', name);
-    ribbonNote.textContent = notes[name];
+    if (stateLabel) { stateLabel.textContent = name; stateLabel.setAttribute('data-live', name); }
+    if (ribbonNote) ribbonNote.textContent = notes[name];
     targetAmplitude = name === 'speaking' ? 21 : name === 'listening' ? 12 : name === 'thinking' ? 6 : 2;
   }
 
   function type(text) {
+    if (!maiText) return;
     maiText.textContent = '';
     var caret = document.createElement('span');
     caret.className = 'caret';
@@ -103,18 +107,21 @@
 
   function finishWake() {
     setState('idle');
-    wakeBtn.disabled = false;
-    wakeBtn.classList.remove('is-listening');
-    wakeBtn.querySelector('.btn-label').textContent = 'Wake again';
+    if (wakeBtn) {
+      wakeBtn.disabled = false;
+      wakeBtn.classList.remove('is-listening');
+      var label = wakeBtn.querySelector('.btn-label');
+      if (label) label.textContent = 'Wake again';
+    }
   }
 
   function wake() {
-    if (wakeBtn.disabled) return;
+    if (!wakeBtn || wakeBtn.disabled) return;
     clearTimers();
     wakeBtn.disabled = true;
     wakeBtn.classList.add('is-listening');
-    youText.textContent = '“Mai, are you there?”';
-    maiText.textContent = '';
+    if (youText) youText.textContent = '\u201CMai, are you there?\u201D';
+    if (maiText) maiText.textContent = '';
     setState('listening');
     drawRibbon();
 
@@ -122,7 +129,7 @@
       setState('speaking');
       amplitude = targetAmplitude;
       drawRibbon();
-      maiText.textContent = reply;
+      if (maiText) maiText.textContent = reply;
       finishWake();
       return;
     }
@@ -145,6 +152,7 @@
   var copyTimer;
 
   function flashCopy(label) {
+    if (!copyBtn) return;
     copyBtn.textContent = label;
     clearTimeout(copyTimer);
     copyTimer = setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1800);
@@ -158,7 +166,8 @@
     field.style.opacity = '0';
     document.body.appendChild(field);
     field.select();
-    var ok = document.execCommand('copy');
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
     field.remove();
     return ok;
   }
@@ -175,5 +184,21 @@
         flashCopy(fallbackCopy(text) ? 'Copied' : 'Select it');
       }
     });
+  }
+
+  /* --- Scroll reveal (CSS fallback; GSAP takes over for JS users) --- */
+  if ('IntersectionObserver' in window && !reduceMotion.matches && !window.gsap) {
+    var reveals = document.querySelectorAll('.reveal');
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) {
+          e.target.classList.add('is-visible');
+          io.unobserve(e.target);
+        }
+      });
+    }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+    reveals.forEach(function (el) { io.observe(el); });
+  } else {
+    document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('is-visible'); });
   }
 })();
