@@ -11,6 +11,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/win v0.0.0-20260619195133-2d76c33a64c1
+	github.com/tetratelabs/wazero v1.12.0
 	github.com/tggo/goSentencePiece v1.1.0
 	github.com/yalue/onnxruntime_go v1.38.1
 	go.uber.org/goleak v1.3.0
@@ -23,7 +24,7 @@ require (
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.0 // indirect
 	github.com/PuerkitoBio/goquery v1.11.0 // indirect
 	github.com/adrg/strutil v0.3.1 // indirect
-	github.com/andybalholm/brotli v1.2.2 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/andybalholm/cascadia v1.3.3 // indirect
 	github.com/araddon/dateparse v0.0.0-20210429162001-6b43995a97de // indirect
 	github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca // indirect
@@ -52,7 +53,6 @@ require (
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.10 // indirect
 	github.com/temoto/robotstxt v1.1.2 // indirect
-	github.com/tetratelabs/wazero v1.12.0 // indirect
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/vcaesar/go-wayland v0.50.0 // indirect
