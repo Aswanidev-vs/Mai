@@ -12,7 +12,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/win v0.0.0-20260619195133-2d76c33a64c1
 	github.com/tetratelabs/wazero v1.12.0
-	github.com/tggo/goSentencePiece v1.1.0
+	github.com/tggo/goSentencePiece v1.1.1
 	github.com/yalue/onnxruntime_go v1.38.1
 	go.uber.org/goleak v1.3.0
 	gonum.org/v1/gonum v0.18.0
@@ -69,5 +69,5 @@ require (
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
 )
